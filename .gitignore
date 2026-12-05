@@ -173,6 +173,8 @@ assets/*.sqlite3
 assets/*.sqlite3-wal
 assets/*.sqlite3-shm
 assets/*.pickle
+assets/*.lock
+assets/*.pid
 log.txt
 
 # 引擎自测（python interactive-bot/captcha_engine.py）产出的样张

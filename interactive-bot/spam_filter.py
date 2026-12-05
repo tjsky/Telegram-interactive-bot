@@ -11,6 +11,7 @@ import time
 import unicodedata
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from urllib.parse import parse_qsl, urlsplit
 
 
 # 零宽 / 双向控制 / 软连字符：最常见的绕过手段
@@ -31,6 +32,48 @@ _URL = re.compile(
 )
 
 _DOMAIN = re.compile(r"(?i)(?:https?://)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)")
+
+# t.me 官方分享参数；其余参数名是客户端不会生成的
+_TME_HOSTS = ("t.me", "telegram.me", "telegram.dog")
+_TME_PARAMS = frozenset({"single", "start", "startgroup", "ref", "text", "embed", "domain"})
+_TME_CODE = re.compile(r"^\d{4,}$")
+
+
+def _tme_shape(url: str) -> tuple[int, bool, str]:
+    """t.me 链接的形态分：返回 (分数, 是否强信号, 理由)。"""
+    try:
+        sp = urlsplit(url if "://" in url else "https://" + url)
+    except ValueError:
+        return 0, False, ""
+    host = (sp.hostname or "").lower()
+    if host not in _TME_HOSTS:
+        return 0, False, ""
+
+    segs = [x for x in sp.path.split("/") if x]
+    pairs = parse_qsl(sp.query, keep_blank_values=True)
+    names = {k for k, _ in pairs}
+
+    bogus = names - _TME_PARAMS
+    if bogus:
+        return 55, True, "伪造参数(" + ",".join(sorted(bogus)[:3]) + ")"
+
+    # single 是开关，带值或与别的参数同现都不是客户端生成的
+    for k, v in pairs:
+        if k == "single" and (v or len(pairs) > 1):
+            return 45, True, "single 参数变形"
+
+    if segs and segs[0] != "c" and names == {"start"} and _TME_CODE.match(dict(pairs)["start"]):
+        return 45, True, "bot 深链推广码"
+
+    return 0, False, ""
+
+
+def _bare_link(raw: str, urls: list[str]) -> bool:
+    """消息除了链接基本没内容。"""
+    rest = raw
+    for u in urls:
+        rest = rest.replace(u, " ", 1)
+    return len(re.sub(r"[\W_]+", "", rest)) <= 3
 
 # emoji / 装饰符号（保留 CJK 与常规标点）
 _EMOJI = re.compile(
@@ -79,8 +122,14 @@ def preview_line(text: str, limit: int = 60) -> str:
         return "（无文本）"
 
     def _short(m: re.Match) -> str:
-        dm = _DOMAIN.search(m.group(0))
-        return f"[{dm.group(1).lower() if dm else 'link'}]"
+        u = m.group(0)
+        dm = _DOMAIN.search(u)
+        if not dm:
+            return "[link]"
+        host = dm.group(1).lower()
+        i = u.lower().find(host)
+        # 保留路径和参数：复核时一眼能看出是什么链接
+        return f"[{host}{u[i + len(host):][:40]}]"
 
     t = _URL.sub(_short, text)
     t = _EMOJI.sub("", t)
@@ -188,6 +237,9 @@ class FilterConfig:
     )
 
     score_multi_links: int = 25     # >=2 个不同链接
+    score_bare_link: int = 20       # 整条消息只有链接
+    # 链接形态只在用户前 N 条消息上判：投放号开局就发，正常人聊起来才可能贴链接
+    early_window: int = 2
     score_long_text: int = 15       # >500 字
     score_no_username: int = 8      # 无 username（弱信号，中国用户很常见）
 
@@ -232,6 +284,13 @@ class SpamStore:
         note TEXT
     );
 
+    CREATE TABLE IF NOT EXISTS spam_seen (
+        user_id    INTEGER PRIMARY KEY,
+        n          INTEGER NOT NULL DEFAULT 0,
+        first_seen REAL,
+        last_seen  REAL
+    );
+
     CREATE TABLE IF NOT EXISTS spam_domain (
         domain     TEXT PRIMARY KEY,
         users      TEXT NOT NULL DEFAULT '',   -- 逗号分隔的 user_id
@@ -256,6 +315,21 @@ class SpamStore:
         self._conn.executescript(self._SCHEMA)
         self._conn.commit()
 
+
+    def bump_seen(self, user_id: int, ts: float) -> int:
+        """累加该用户发过多少条消息，返回本次序号。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT n FROM spam_seen WHERE user_id=?", (user_id,)
+            ).fetchone()
+            n = (row[0] if row else 0) + 1
+            self._conn.execute(
+                "INSERT INTO spam_seen(user_id,n,first_seen,last_seen) VALUES(?,?,?,?) "
+                "ON CONFLICT(user_id) DO UPDATE SET n=excluded.n, last_seen=excluded.last_seen",
+                (user_id, n, ts, ts),
+            )
+            self._conn.commit()
+        return n
 
     def add_fp(self, fp: int, user_id: int, ts: float, blocked: bool) -> None:
         """只存 64 位指纹，不存原文。"""
@@ -446,16 +520,21 @@ class SpamFilter:
         raw = msg.text or ""
         norm = normalize(raw)
         d = Decision(block=False, first_line=preview_line(raw))
+        seen = self.store.bump_seen(msg.user_id, now)
 
         if not norm:
             return d  # 纯媒体/纯表情，交给别的手段
 
         fp = simhash(norm)
+        # 只有链接的消息归一化后只剩域名，指纹区分不出 t.me/频道A 和 t.me/频道B，
+        # 拿它做同文/黑名单判定会把所有人分享的 t.me 链接当成同一条
+        has_text = bool(re.sub(r"\x01[^\x01]*\x01", "", norm).strip())
+
         reasons: list[str] = []
         score = 0
         strong = False
 
-        if self.store.is_blacklisted(fp):
+        if has_text and self.store.is_blacklisted(fp):
             d.block = True
             d.score = 100
             d.strong = True
@@ -464,11 +543,12 @@ class SpamFilter:
             return d
 
         dup_users: set[int] = set()
-        for ofp, ouid in self.store.near_dups(
-            fp, now - cfg.near_dup_window, msg.user_id
-        ):
-            if hamming(fp, ofp) <= cfg.near_dup_distance:
-                dup_users.add(ouid)
+        if has_text:
+            for ofp, ouid in self.store.near_dups(
+                fp, now - cfg.near_dup_window, msg.user_id
+            ):
+                if hamming(fp, ofp) <= cfg.near_dup_distance:
+                    dup_users.add(ouid)
 
         if dup_users:
             score += cfg.near_dup_score
@@ -491,6 +571,21 @@ class SpamFilter:
         elif wh:
             score += cfg.weak_keyword_score
             reasons.append("弱关键词(%s)" % wh[0])
+
+        # t.me 在白名单里不参与域名统计，引流投放只能靠链接形态识别；
+        # 只在开头几条上判，避免聊天中途贴频道链接被误伤
+        if seen <= cfg.early_window:
+            urls = _URL.findall(raw)
+            best = (0, False, "")
+            for u in urls:
+                s, st, why = _tme_shape(u)
+                if s > best[0]:
+                    best = (s, st, why)
+            if best[0]:
+                bare = _bare_link(raw, urls)
+                score += best[0] + (cfg.score_bare_link if bare else 0)
+                strong = strong or best[1]
+                reasons.append(best[2] + ("+纯链接" if bare else ""))
 
         domains = [m.lower() for m in _DOMAIN.findall(raw or "")]
         d.domains = sorted(set(domains))
@@ -587,7 +682,10 @@ def build_daily_report(store: SpamStore, day: datetime | None = None, limit: int
     def _risky(r) -> bool:
         """老客户被拦、或没有任何高置信信号支撑的拦截，才进复核。"""
         rs = r["reasons"] or ""
-        high_conf = any(k in rs for k in ("精确命中", "跨账号同文", "强关键词"))
+        high_conf = any(
+            k in rs
+            for k in ("精确命中", "跨账号同文", "强关键词", "伪造参数", "single 参数")
+        )
         return (not r["is_new"]) or (not high_conf)
 
     suspicious = [r for r in rows if _risky(r)]

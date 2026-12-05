@@ -75,10 +75,13 @@ from .spam_filter import (
 )
 from .utils import delete_message_later
 
-# 建表：create_all 只补缺失的表，加列由 ensure_schema() 负责
-Base.metadata.create_all(bind=engine)
-ensure_schema()
-ensure_indexes()
+
+def _prepare_db() -> None:
+    """建表：create_all 只补缺失的表，加列与索引单独处理。"""
+    Base.metadata.create_all(bind=engine)
+    ensure_schema()
+    ensure_indexes()
+
 
 TZ = pytz.timezone(os.getenv("BOT_TIMEZONE", "Asia/Shanghai"))
 
@@ -1616,6 +1619,41 @@ async def on_edited_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         logger.debug(f"edited notify failed: {e}")
 
 
+async def _handle_conflict(context: ContextTypes.DEFAULT_TYPE, err: Conflict) -> None:
+    """getUpdates 撞车。
+
+    网络抖动后旧的长轮询在 Telegram 侧还挂着，重连时会撞一次，PTB 自己会重试；
+    只有短时间内反复撞，才说明确实有第二个进程在用同一个 token。
+    """
+    now = time.time()
+    first = context.bot_data.get("conflict_first", now)
+    if now - first > 600:
+        context.bot_data["conflict_first"] = first = now
+        context.bot_data["conflict_count"] = 0
+    n = context.bot_data.get("conflict_count", 0) + 1
+    context.bot_data["conflict_count"] = n
+
+    if n < 3:
+        logger.warning(f"轮询撞车（多半是网络抖动，会自动重连）：{err}")
+        return
+
+    logger.error(f"10 分钟内第 {n} 次轮询撞车，同一个 token 很可能有第二个轮询源")
+    if n > 3:
+        return
+
+    try:
+        await context.bot.send_message(
+            admin_group_id,
+            "⚠️ 10 分钟内撞车 3 次，同一个 bot token 可能有两个轮询源。\n"
+            "确认没有第二台机器、第二个进程或另一份部署在跑：\n"
+            "<code>ps -ef | grep -i interactive-bot</code>\n"
+            "若确实是单实例，这类冲突会自行恢复，可忽略。",
+            parse_mode="HTML",
+        )
+    except Exception:
+        pass
+
+
 async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """更新处理链的最外层兜底。"""
     err = context.error
@@ -1623,6 +1661,11 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
     # 不能 isinstance(err, NetworkError)：BadRequest 也是子类
     if _is_retryable(err):
         logger.warning(f"网络异常（可自愈）：{type(err).__name__}: {err}")
+        return
+
+    # 轮询撞车不是代码错误，逐次打 traceback 只会把真问题淹掉
+    if isinstance(err, Conflict):
+        await _handle_conflict(context, err)
         return
 
     if isinstance(err, RetryAfter):
@@ -1681,8 +1724,55 @@ async def post_init(application):
         logger.info(f"后台群命令菜单未生效: {e}")
 
 
+_LOCK_FH = None
+
+
+def _single_instance_lock():
+    """同目录只允许一个进程轮询，抢不到锁直接退出。
+
+    两个进程用同一个 token 轮询时，Telegram 会不停返回 Conflict，
+    双方都收不到消息。与其让它跑起来再报错，不如启动时就挡住。
+    """
+    global _LOCK_FH
+
+    lock_path = os.path.join(ASSETS_DIR, f"{app_name}.lock")
+    pid_path = os.path.join(ASSETS_DIR, f"{app_name}.pid")
+    # 锁和数据分开：Windows 的区段锁连读取都会拒绝，pid 写在锁文件里就读不出来
+    fh = os.fdopen(os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o644), "r+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        holder = ""
+        try:
+            with open(pid_path, encoding="utf-8") as f:
+                holder = f.read(32).strip()
+        except OSError:
+            pass
+        fh.close()
+        logger.error(
+            f"已有实例在运行{f'（pid={holder}）' if holder else ''}，本次启动终止：{lock_path}"
+        )
+        raise SystemExit(1)
+
+    with open(pid_path, "w", encoding="utf-8") as f:
+        f.write(str(os.getpid()))
+    # 挂在模块级，避免调用方丢掉返回值后句柄被回收、锁提前释放
+    _LOCK_FH = fh
+    return fh
+
+
 if __name__ == "__main__":
     os.makedirs(ASSETS_DIR, exist_ok=True)
+    # 先抢锁再碰数据库：两个进程同时建表会撞 SQLite 写锁
+    _lock = _single_instance_lock()  # 必须活到进程结束，否则锁会被回收
+    _prepare_db()
 
     pickle_persistence = PicklePersistence(
         filepath=os.path.join(ASSETS_DIR, f"{app_name}.pickle")
