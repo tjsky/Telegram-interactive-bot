@@ -12,6 +12,8 @@ assets/*.sqlite3
 assets/*.sqlite3-wal
 assets/*.sqlite3-shm
 assets/*.pickle
+assets/*.lock
+assets/*.pid
 log.txt
 interactive-bot/preview/
 .vscode/

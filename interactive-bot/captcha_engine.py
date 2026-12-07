@@ -120,6 +120,9 @@ class ChallengeStore:
         self._lock = threading.RLock()
         self._challenges: dict[int, Challenge] = {}
         self._conn: sqlite3.Connection | None = None
+        # 冷却期内还在发消息的次数。只放内存：判断的是当下这一轮验证，
+        # 进程重启后从零开始即可
+        self._blocked: dict[int, list[float]] = {}
 
         if persist_path:
             self._conn = sqlite3.connect(persist_path, check_same_thread=False)
@@ -138,6 +141,27 @@ class ChallengeStore:
         with self._lock:
             return self._challenges.pop(user_id, None)
 
+    def bump_blocked(self, user_id: int, now: float | None = None, window: float = 300.0) -> int:
+        """冷却期内又发了一条消息，返回窗口内的累计次数。
+
+        人看到"请等待 N 秒"就停了；脚本不看提示，会一直发。
+        """
+        now = now or time.time()
+        with self._lock:
+            ts = [t for t in self._blocked.get(user_id, []) if now - t <= window]
+            ts.append(now)
+            self._blocked[user_id] = ts
+            return len(ts)
+
+    def blocked_count(self, user_id: int, window: float = 300.0) -> int:
+        now = time.time()
+        with self._lock:
+            return len([t for t in self._blocked.get(user_id, []) if now - t <= window])
+
+    def clear_blocked(self, user_id: int) -> None:
+        with self._lock:
+            self._blocked.pop(user_id, None)
+
     def peek_challenge(self, user_id: int) -> Challenge | None:
         with self._lock:
             return self._challenges.get(user_id)
@@ -148,6 +172,9 @@ class ChallengeStore:
             dead = [u for u, c in self._challenges.items() if now - c.issued_at > 900]
             for u in dead:
                 self._challenges.pop(u, None)
+            stale = [u for u, ts in self._blocked.items() if not ts or now - ts[-1] > 3600]
+            for u in stale:
+                self._blocked.pop(u, None)
             # 已发答案留 24 小时，只服务于蜜罐判断
             if self._conn:
                 self._conn.execute("DELETE FROM captcha_issued WHERE ts<?", (now - 86400,))
@@ -579,6 +606,10 @@ class CaptchaEngine:
         """是否已通过验证，且通过时间在 allow_after_pass 之内（默认永久）。"""
         _, banned, _, passed_at = self.store.get_state(user_id)
         return bool(passed_at) and not banned
+
+    def looks_automated(self, user_id: int, limit: int = 5, window: float = 300.0) -> bool:
+        """冷却期间连续发消息，像脚本而不像人。"""
+        return self.store.blocked_count(user_id, window) >= limit
 
 
 def _hamming(a: str, b: str) -> int:

@@ -329,6 +329,10 @@ _PENDING_MAX = 5                # 每个用户最多扣几条
 _PENDING_USERS = 2000           # 全局最多跟踪多少个未验证用户
 _pending: dict[int, list[tuple[float, object]]] = {}
 
+# 冷却期内还在提交答案这么多条，基本不可能是人：脚本不读"请等待 N 秒"的提示。
+# 留到 4 是给"手滑连着重输三次"的人留余量，6 秒一条的脚本照样撞上
+_AUTO_BLOCK_LIMIT = 4
+
 GATE_PASS = "pass"              # 已通过验证，本条正常转发
 GATE_STOP = "stop"              # 本条已被消费（发图 / 提示 / 冷却）
 GATE_VERIFIED = "verified"      # 刚通过验证，本条是答案，缓存的消息交给调用方补发
@@ -350,6 +354,37 @@ def _buffer_message(uid: int, msg) -> None:
 def _take_buffered(uid: int) -> list:
     now = time.time()
     return [m for ts, m in _pending.pop(uid, []) if now - ts < _PENDING_TTL]
+
+
+async def _drop_conversation(context: ContextTypes.DEFAULT_TYPE, uid: int) -> None:
+    """删掉这个用户的话题和后台记录。"""
+    with db_session() as s:
+        u = s.query(User).filter(User.user_id == uid).first()
+        thread_id = (u.message_thread_id or 0) if u else 0
+
+    if thread_id:
+        try:
+            await _retry(lambda: context.bot.delete_forum_topic(admin_group_id, thread_id))
+        except Exception as e:
+            logger.warning(f"删除话题失败 uid={uid} thread={thread_id}: {e}")
+
+    with db_session() as s:
+        s.query(MessageMap).filter(MessageMap.user_id == uid).delete()
+        s.query(MediaGroupMesssage).filter(MediaGroupMesssage.chat_id == uid).delete()
+        if thread_id:
+            s.query(FormnStatus).filter(FormnStatus.message_thread_id == thread_id).delete()
+        s.query(User).filter(User.user_id == uid).update({"message_thread_id": 0})
+
+    for k in [k for k in _sent_groups if k.startswith(f"{uid}:")]:
+        _sent_groups.pop(k, None)
+
+
+async def _drop_automated(context: ContextTypes.DEFAULT_TYPE, uid: int, reason: str) -> None:
+    """判定为自动化：扣住的消息不补发、后台话题删掉、账号拉黑。"""
+    _pending.pop(uid, None)
+    captcha_engine.store.mark_banned(uid)
+    logger.info(f"判定为自动化 uid={uid}（{reason}），不补发，清空后台话题")
+    await _drop_conversation(context, uid)
 
 
 def _looks_like_answer(text: str) -> bool:
@@ -427,12 +462,16 @@ async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
     # 冷却 / 拉黑检查必须在生成图片之前，否则高频消息会不停刷图
     left = captcha_engine.cooldown_left(uid)
     if left < 0:
-        await safe_reply(update, "账号已被限制，如有疑问请通过其他渠道联系。")
+        # 已拉黑。回话等于告诉对方"bot 在线且在响应"，只会招来更多刷屏
         return GATE_STOP
     if left > 0:
-        mins, secs = int(left // 60), int(left % 60)
-        wait = f"{mins} 分 {secs} 秒" if mins else f"{secs} 秒"
-        await _nag(update, context, f"请等待 {wait} 后再试。")
+        # 冷却期内完全静默：答错那一次已经说了要等多久，之后每条都回一句
+        # 就成了给自动化脚本的存活反馈。但"还在提交答案"要记下来 ——
+        # 人会等，脚本不会；求助类消息（"图看不清"）不算，否则正常人也中招
+        if msg is not None and _looks_like_answer(msg.text or msg.caption or ""):
+            n = captcha_engine.store.bump_blocked(uid)
+            if n >= _AUTO_BLOCK_LIMIT:
+                await _drop_automated(context, uid, f"冷却期内仍在提交答案 {n} 次")
         return GATE_STOP
 
     ch = captcha_engine.store.peek_challenge(uid)
@@ -474,7 +513,11 @@ async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
         return GATE_STOP
 
     # WRONG：挑战已消费，下一条消息会拿到新图
-    await safe_reply(update, f"答案不正确，请等待 {int(result.cooldown_left)} 秒后重试。")
+    await safe_reply(
+        update,
+        f"答案不正确，{int(result.cooldown_left)} 秒后再试"
+        "（这段时间发的消息不会处理）。",
+    )
     return GATE_STOP
 
 
@@ -940,7 +983,11 @@ _HELP_ADMIN = """<b>管理员命令</b>
 /help — 帮助文档
 /clear — 在对应的话题里发送：关闭该会话并删除话题
 /broadcast — 回复一条消息再发送：把它广播给全部用户（除非你有广播需求，否则慎用）
-/release_user 用户ID — 解封用户（用于解封被误判 SPAM 和验证码错误次数太多的）
+/release_user 用户ID — 解封用户（误判 SPAM、验证码错误次数太多），并把被拦消息补发过来
+/ban 用户ID — 删掉该用户的话题和后台消息并封禁，用来清理已经混进来的广告号
+/block 关键词 — 加一条过滤词，命中即拦。一段时间内广告话术很固定，遇到就加
+/unblock 关键词 — 删掉加错的词
+/blocklist — 查看当前全部过滤词
 
 <b>日常操作</b>
 
@@ -956,7 +1003,7 @@ _PRIVACY = """<b>我们目前收集并处理以下信息：</b>
 • <b>您消息的指纹</b> — 用来识别和标记 SPAM 广告消息。正常消息只存指纹、不存消息，
   30 天后删除；被判为广告的保留 180 天。
 • <b>被判定为广告的消息原文</b> — 正常消息不存原文，只存被判定为疑似广告的。
-  保留 180 天，用于复核和误封申诉。
+  保留 180 天，用于复核和误封申诉；判定有误的话，管理员放行时会把它们补发过去。
 • <b>人机验证状态</b> — 这个不存就每次都需要做人机验证了。
 • <b>图片、视频、文件的 file_id</b> — 你发的图片、视频、文件不会下载到 Bot 的服务器上，
   文件本体都在 Telegram 服务器上，Bot 只做转发。
@@ -1088,6 +1135,53 @@ async def _broadcast(context: ContextTypes.DEFAULT_TYPE):
     logger.info(f"broadcast done: {done} ok, {failed} failed")
 
 
+async def _redeliver_blocked(context: ContextTypes.DEFAULT_TYPE, uid: int) -> int:
+    """把被拦下的消息补发进后台话题，返回成功条数。
+
+    按 message_id 原样 copy，媒体和排版都不变；消息已被用户撤回时退回发原文。
+    """
+    rows = spam_store.held_messages(uid)
+    if not rows:
+        return 0
+
+    tg_user = _user_stub(uid, _load_user(uid))
+    thread_id = await ensure_thread(context, tg_user)
+    done = 0
+    for r in rows:
+        sent = None
+        try:
+            sent, thread_id = await _copy_into_topic(
+                context, uid, tg_user, thread_id, r["chat_id"], r["message_id"]
+            )
+        except Exception as e:
+            logger.warning(f"redeliver failed uid={uid} msg={r['message_id']}: {e}")
+
+        if sent is None:
+            text = (r["text"] or "").strip()
+            if not text:
+                continue
+            try:
+                sent = await _retry(
+                    lambda t=text: context.bot.send_message(
+                        admin_group_id, t, message_thread_id=thread_id
+                    )
+                )
+            except Exception as e:
+                logger.warning(f"redeliver text failed uid={uid}: {e}")
+                continue
+
+        with db_session() as s:
+            s.add(
+                MessageMap(
+                    user_chat_message_id=r["message_id"],
+                    group_chat_message_id=sent.message_id,
+                    user_id=uid,
+                )
+            )
+        done += 1
+    return done
+
+
 async def release_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = update.effective_user
     if not _is_admin(user.id):
@@ -1101,12 +1195,95 @@ async def release_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await safe_reply(update, "user_id 必须是数字")
         return
 
-    spam_store.release_user(uid)
     captcha_engine.store.reset(uid)
+    # 冷却期计数和静默标记都在内存里，不一起清掉的话放行等于没放
+    captcha_engine.store.clear_blocked(uid)
+    _silenced.pop(uid, None)
+    # _pending 故意保留：验证前被扣住的那几条还在，他重新过验证时会被补发
     with db_session() as s:
         if u := s.query(User).filter(User.user_id == uid).first():
             u.message_thread_id = 0
-    await safe_reply(update, f"已放行 {uid}，验证状态与冷却已清除。")
+
+    sent = await _redeliver_blocked(context, uid)
+    spam_store.release_user(uid)
+    await safe_reply(
+        update,
+        f"已放行 {uid}：验证状态与冷却已清除，静默已解除。\n"
+        + (f"补发了 {sent} 条被拦下的消息。" if sent else "没有需要补发的消息。")
+        + "\n验证前被扣住的那几条，他重新过验证后会自动补发；已随话题删掉的消息找不回来。",
+    )
+
+
+async def ban_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/ban <user_id>：删话题、清记录、拉黑，一次性清掉已经进来的广告号。"""
+    if not _is_admin(update.effective_user.id):
+        return
+    if not context.args:
+        await safe_reply(update, "用法：/ban <user_id>")
+        return
+    try:
+        uid = int(context.args[0])
+    except ValueError:
+        await safe_reply(update, "user_id 必须是数字")
+        return
+
+    _pending.pop(uid, None)
+    captcha_engine.store.mark_banned(uid)
+    captcha_engine.store.clear_blocked(uid)
+    await _drop_conversation(context, uid)
+    await safe_reply(update, f"已封禁 {uid}，话题与后台消息已清空。")
+
+
+def _keyword_arg(context: ContextTypes.DEFAULT_TYPE) -> str:
+    # 词里可能有空格（"earn daily"），args 是按空格切的，拼回去
+    return " ".join(context.args or []).strip()
+
+
+async def block_word(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/block <词>：按当前广告类型临时加词，立即生效。"""
+    if not _is_admin(update.effective_user.id):
+        return
+    word = _keyword_arg(context)
+    if not word:
+        await safe_reply(update, "用法：/block <词>，例如 /block 佩佩娃")
+        return
+    err = spam_filter.keywords.add(word, spam_filter.cfg.user_keyword_min_len)
+    if err:
+        await safe_reply(update, f"没加进去：{err}")
+        return
+    n = len(spam_filter.keywords.words())
+    await safe_reply(update, f"已加入「{word}」，命中即拦。当前共 {n} 个词。")
+
+
+async def unblock_word(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/unblock <词>：撤销误加的词。"""
+    if not _is_admin(update.effective_user.id):
+        return
+    word = _keyword_arg(context)
+    if not word:
+        await safe_reply(update, "用法：/unblock <词>")
+        return
+    if not spam_filter.keywords.remove(word):
+        await safe_reply(update, f"列表里没有「{word}」。")
+        return
+    await safe_reply(update, f"已移除「{word}」。")
+
+
+async def blocklist(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/blocklist：看当前自定义词。"""
+    if not _is_admin(update.effective_user.id):
+        return
+    words = spam_filter.keywords.words()
+    if not words:
+        await safe_reply(
+            update,
+            "还没有自定义词。用 /block <词> 添加，也可以直接编辑\n"
+            f"{spam_filter.keywords.path}（一行一个，# 开头是注释）。",
+        )
+        return
+    shown = "、".join(words[:100])
+    more = f"\n…另有 {len(words) - 100} 个" if len(words) > 100 else ""
+    await safe_reply(update, f"自定义词 {len(words)} 个：\n{shown}{more}")
 
 
 async def daily_spam_report(context: ContextTypes.DEFAULT_TYPE):
@@ -1125,6 +1302,8 @@ async def daily_prune(context: ContextTypes.DEFAULT_TYPE):
     cutoff = time.time() - 86400
     for k in [k for k, (_, ts) in _buckets.items() if ts < cutoff]:
         _buckets.pop(k, None)
+    # 重复检测的每用户缓冲同样按 uid 存
+    spam_filter.prune_memory()
     logger.info(f"pruned {n} spam fingerprints")
 
 
@@ -1186,6 +1365,21 @@ async def _maybe_escalate(uid: int, tg_user, context: ContextTypes.DEFAULT_TYPE)
         )
     except Exception as e:
         logger.warning(f"escalate failed: {e}")
+
+
+# 判为自动化的用户：整条链路静默一段时间，连验证码都不发
+_SILENCE_TTL = 1800.0
+_silenced: dict[int, float] = {}   # uid -> 解除时间
+
+
+def _is_silenced(uid: int) -> bool:
+    until = _silenced.get(uid)
+    if until is None:
+        return False
+    if until < time.time():
+        _silenced.pop(uid, None)
+        return False
+    return True
 
 
 # 同时处理的更新上限，超出说明是脚本在灌
@@ -1310,6 +1504,10 @@ async def _handle_u2a(
         logger.info(f"stopped uid={uid} dropped msg={msg.message_id}")
         return
 
+    if _is_silenced(uid):
+        logger.info(f"silenced uid={uid} dropped msg={msg.message_id}")
+        return
+
     if context.user_data.get("shadow_banned"):
         logger.info(f"shadow-banned {uid} dropped")
         return
@@ -1324,6 +1522,11 @@ async def _handle_u2a(
         return
 
     if gate == GATE_VERIFIED:
+        # 在冷却期里刷过消息的号，即使最后答对了也不补发：
+        # 验证前扣下的那几条正是广告，补发等于把广告亲手送进后台
+        if captcha_engine.looks_automated(uid, limit=_AUTO_BLOCK_LIMIT):
+            await _drop_automated(context, uid, "通关前在冷却期刷消息")
+            return
         pending = _take_buffered(uid)
         if not pending:
             await safe_reply(update, "验证通过，请发送你的消息。")
@@ -1349,12 +1552,20 @@ async def _handle_u2a(
             username=user.username or "",
             is_new_user=is_new,
             has_media=msg.effective_attachment is not None,
+            message_id=msg.id,
+            chat_id=update.effective_chat.id,
         )
     )
 
     if verdict.block:
         # 静默失败：不回复、不转发、不建话题
         logger.info(f"blocked uid={uid} score={verdict.score} {verdict.reasons}")
+        if verdict.silent:
+            # 判为脚本：整条链路停 30 分钟，并把已经进了后台的话题一起删掉。
+            # 不拉黑 —— 万一有人真的把同一句话说了三遍，30 分钟后还能回来
+            _silenced[uid] = time.time() + _SILENCE_TTL
+            logger.info(f"automation uid={uid} 静默 {int(_SILENCE_TTL / 60)} 分钟，清空后台话题")
+            await _drop_conversation(context, uid)
         await _maybe_escalate(uid, user, context)
         return
 
@@ -1707,6 +1918,10 @@ _ADMIN_GROUP_COMMANDS = _USER_COMMANDS + [
     BotCommand("clear", "在话题里发送：关闭会话并删除话题"),
     BotCommand("broadcast", "回复一条消息发送：广播给全部用户"),
     BotCommand("release_user", "放行用户：/release_user 用户ID"),
+    BotCommand("ban", "删话题并封禁：/ban 用户ID"),
+    BotCommand("block", "加过滤词：/block 关键词"),
+    BotCommand("unblock", "删过滤词：/unblock 关键词"),
+    BotCommand("blocklist", "查看当前过滤词"),
 ]
 
 
@@ -1812,7 +2027,15 @@ if __name__ == "__main__":
             ~filters.COMMAND & filters.Chat([admin_group_id]), forwarding_message_a2u
         )
     )
-    for cmd, fn in (("clear", clear), ("broadcast", broadcast), ("release_user", release_user)):
+    for cmd, fn in (
+        ("clear", clear),
+        ("broadcast", broadcast),
+        ("release_user", release_user),
+        ("ban", ban_user),
+        ("block", block_word),
+        ("unblock", unblock_word),
+        ("blocklist", blocklist),
+    ):
         application.add_handler(CommandHandler(cmd, fn, filters.Chat([admin_group_id])))
 
     application.add_error_handler(error_handler)

@@ -9,6 +9,7 @@ import sqlite3
 import threading
 import time
 import unicodedata
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlsplit
@@ -214,18 +215,35 @@ class FilterConfig:
         "日赚", "月入", "躺赚", "稳赚", "刷单", "返利", "博彩", "菠菜",
         "棋牌", "裸聊", "约炮", "外围", "办证", "代开", "下款", "涨粉",
         "引流", "解封", "招商加盟", "高额返点",
+        # 卖自动化工具（过验证 / 群发 / 养号）
+        "群发器", "群控", "云控", "养号", "接码", "打码平台",
+        "批量加群", "自动加群", "群发软件", "过验证版",
         # 英文灰产
         "crypto", "usdt", "airdrop", "earn daily", "investment plan",
     )
     weak_keywords: tuple[str, ...] = (
         # 联系方式：正常用户也会提到
-        "微信", "weixin", "wx号", "vx", "qq号", "扣扣", "加我", "私聊我",
+        "微信", "weixin", "wx号", "vx", "qq号", "扣扣", "加我", "私聊我", "私我",
         # 边缘词
         "兼职", "代理", "推广", "贷款", "发票", "彩票", "同城",
+        # 引流话术：用户自己也会说"过验证失败"，只能算弱信号
+        "群发", "加群", "过验证", "频道主",
     )
     strong_keyword_score: int = 55      # 单个强词就够阈值
     weak_keyword_score: int = 15        # 单个弱词只是加分
     weak_keyword_score_multi: int = 40  # 两个以上弱词
+
+    # 管理员自己维护的词表，命中即拦（用户明确要按当前广告类型加词）
+    user_keyword_file: str = ""         # 留空则用 assets/keywords.txt
+    user_keyword_score: int = 60
+    user_keyword_min_len: int = 2
+
+    # 短时间反复发同一句。只对 ASCII 串生效：中文重复多半是人在催问，
+    # 而脚本刷的是固定口令/验证码这种字母数字串
+    repeat_window: float = 120.0
+    repeat_hit: int = 3                 # 窗口内第 N 次起拦
+    repeat_min_len: int = 5
+    repeat_max_len: int = 12
 
     # 白名单域名不参与多账号统计，否则 t.me 这类会被误封
     domain_whitelist: tuple[str, ...] = (
@@ -274,7 +292,9 @@ class SpamStore:
         is_new   INTEGER NOT NULL DEFAULT 1,
         ts       REAL NOT NULL,
         released INTEGER NOT NULL DEFAULT 0,
-        reviewed INTEGER NOT NULL DEFAULT 0
+        reviewed INTEGER NOT NULL DEFAULT 0,
+        message_id INTEGER NOT NULL DEFAULT 0,
+        chat_id    INTEGER NOT NULL DEFAULT 0
     );
     CREATE INDEX IF NOT EXISTS ix_block_ts ON spam_block(ts);
 
@@ -307,13 +327,24 @@ class SpamStore:
             root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             path = os.path.join(root, "assets", "spam.db")
         os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.path = path
 
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(path, check_same_thread=False)
         self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.execute("PRAGMA busy_timeout=5000")
         self._conn.executescript(self._SCHEMA)
+        self._migrate()
         self._conn.commit()
+
+    def _migrate(self) -> None:
+        """老库补列：create_all 那套在这里不适用。"""
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(spam_block)")}
+        for name in ("message_id", "chat_id"):
+            if name not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE spam_block ADD COLUMN {name} INTEGER NOT NULL DEFAULT 0"
+                )
 
 
     def bump_seen(self, user_id: int, ts: float) -> int:
@@ -425,15 +456,19 @@ class SpamStore:
         ts: float,
         strong: bool = True,
         is_new: bool = True,
+        message_id: int = 0,
+        chat_id: int = 0,
     ) -> int:
         with self._lock:
             cur = self._conn.execute(
                 "INSERT INTO spam_block"
-                "(user_id,name,username,text,norm,score,reasons,strong,is_new,ts) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                "(user_id,name,username,text,norm,score,reasons,strong,is_new,ts,"
+                "message_id,chat_id) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     user_id, name, username, text[:4000], norm, score,
                     "|".join(reasons), int(strong), int(is_new), ts,
+                    message_id, chat_id,
                 ),
             )
             self._conn.commit()
@@ -471,6 +506,18 @@ class SpamStore:
             )
             self._conn.commit()
 
+    def held_messages(self, user_id: int, days: int = 7) -> list[sqlite3.Row]:
+        """放行时要补发的那些消息：还留着 message_id 的才算。"""
+        cutoff = time.time() - days * 86400
+        with self._lock:
+            self._conn.row_factory = sqlite3.Row
+            return self._conn.execute(
+                "SELECT id, message_id, chat_id, text, ts FROM spam_block "
+                "WHERE user_id=? AND ts>=? AND message_id>0 AND chat_id>0 "
+                "AND released=0 ORDER BY id",
+                (user_id, cutoff),
+            ).fetchall()
+
 
     def prune(self, normal_days: int = 30, blocked_days: int = 180) -> int:
         """清理指纹表。不清理的话 spam_fp 会无限增长，最终拖慢 LSH 查询。"""
@@ -484,8 +531,75 @@ class SpamStore:
                 "DELETE FROM spam_fp WHERE blocked=1 AND ts<?",
                 (now - blocked_days * 86400,),
             ).rowcount
+            # 拦截记录里存着消息原文，留着是为了复核和误封补发，到期必须清
+            n3 = self._conn.execute(
+                "DELETE FROM spam_block WHERE ts<?", (now - blocked_days * 86400,)
+            ).rowcount
             self._conn.commit()
-            return n1 + n2
+            return n1 + n2 + n3
+
+
+class UserKeywords:
+    """管理员维护的词表：一行一个，# 开头是注释，改完自动生效。"""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._words: tuple[str, ...] = ()
+        self._mtime = -1.0
+        self._next_check = 0.0
+        self.reload(force=True)
+
+    def reload(self, force: bool = False) -> None:
+        now = time.time()
+        if not force and now < self._next_check:
+            return
+        self._next_check = now + 5.0
+        try:
+            mtime = os.stat(self.path).st_mtime
+        except OSError:
+            self._words, self._mtime = (), -1.0
+            return
+        if mtime == self._mtime:
+            return
+        words: list[str] = []
+        try:
+            with open(self.path, encoding="utf-8") as f:
+                for line in f:
+                    w = line.strip().lower()
+                    if w and not w.startswith("#"):
+                        words.append(w)
+        except OSError:
+            return
+        self._words = tuple(dict.fromkeys(words))
+        self._mtime = mtime
+
+    def words(self) -> tuple[str, ...]:
+        self.reload()
+        return self._words
+
+    def add(self, word: str, min_len: int = 2) -> str:
+        """返回空串表示成功，否则是拒绝原因。"""
+        w = (word or "").strip().lower()
+        if len(w) < min_len:
+            return f"太短，至少 {min_len} 个字符"
+        if "\n" in w or "\r" in w:
+            return "不能包含换行"
+        if w in self.words():
+            return "已经在列表里了"
+        with open(self.path, "a", encoding="utf-8") as f:
+            f.write(w + "\n")
+        self.reload(force=True)
+        return ""
+
+    def remove(self, word: str) -> bool:
+        w = (word or "").strip().lower()
+        if w not in self.words():
+            return False
+        keep = [x for x in self.words() if x != w]
+        with open(self.path, "w", encoding="utf-8") as f:
+            f.write("\n".join(keep) + ("\n" if keep else ""))
+        self.reload(force=True)
+        return True
 
 
 @dataclass
@@ -496,6 +610,8 @@ class MsgInfo:
     username: str = ""
     is_new_user: bool = True      # 从没在 User 表里出现过
     has_media: bool = False
+    message_id: int = 0           # 放行时按它把原文补发回去
+    chat_id: int = 0
 
 
 @dataclass
@@ -506,6 +622,7 @@ class Decision:
     first_line: str = ""
     review: bool = False          # 放行但需要人工看
     strong: bool = False          # 是否存在强信号（弱关键词不算）
+    silent: bool = False          # 判为自动化：撤回已转发的、并整段静默
     domains: list[str] = field(default_factory=list)
 
 
@@ -513,6 +630,29 @@ class SpamFilter:
     def __init__(self, cfg: FilterConfig | None = None, store: SpamStore | None = None):
         self.cfg = cfg or FilterConfig()
         self.store = store or SpamStore()
+        kw_path = self.cfg.user_keyword_file or os.path.join(
+            os.path.dirname(self.store.path), "keywords.txt"
+        )
+        self.keywords = UserKeywords(kw_path)
+        # 每用户最近几条消息，用来识别"每 6 秒重发同一串"的脚本
+        self._recent: dict[int, deque[tuple[float, str]]] = {}
+
+    def _bump_repeat(self, uid: int, plain: str, now: float) -> int:
+        dq = self._recent.setdefault(uid, deque())
+        while dq and now - dq[0][0] > self.cfg.repeat_window:
+            dq.popleft()
+        n = sum(1 for _, t in dq if t == plain) + 1
+        dq.append((now, plain))
+        while len(dq) > 30:
+            dq.popleft()
+        return n
+
+    def prune_memory(self, keep: float = 900.0) -> int:
+        now = time.time()
+        dead = [u for u, dq in self._recent.items() if not dq or now - dq[-1][0] > keep]
+        for u in dead:
+            self._recent.pop(u, None)
+        return len(dead)
 
     def check(self, msg: MsgInfo) -> Decision:
         cfg = self.cfg
@@ -528,7 +668,15 @@ class SpamFilter:
         fp = simhash(norm)
         # 只有链接的消息归一化后只剩域名，指纹区分不出 t.me/频道A 和 t.me/频道B，
         # 拿它做同文/黑名单判定会把所有人分享的 t.me 链接当成同一条
-        has_text = bool(re.sub(r"\x01[^\x01]*\x01", "", norm).strip())
+        plain = re.sub(r"\x01[^\x01]*\x01", "", norm).strip()
+        has_text = bool(plain)
+        # 只统计"含字母的短 ASCII 串"：中文催问、纯数字选项都不算
+        countable = (
+            plain.isascii()
+            and not plain.isdigit()
+            and cfg.repeat_min_len <= len(plain) <= cfg.repeat_max_len
+        )
+        reps = self._bump_repeat(msg.user_id, plain, now) if countable else 0
 
         reasons: list[str] = []
         score = 0
@@ -571,6 +719,18 @@ class SpamFilter:
         elif wh:
             score += cfg.weak_keyword_score
             reasons.append("弱关键词(%s)" % wh[0])
+
+        uk = [w for w in self.keywords.words() if w in norm]
+        if uk:
+            score += cfg.user_keyword_score
+            strong = True
+            reasons.append("自定义词(" + ",".join(uk[:3]) + ")")
+
+        if reps >= cfg.repeat_hit:
+            score += 100
+            strong = True
+            d.silent = True
+            reasons.append(f"{int(cfg.repeat_window)}秒内重复×{reps}")
 
         # t.me 在白名单里不参与域名统计，引流投放只能靠链接形态识别；
         # 只在开头几条上判，避免聊天中途贴频道链接被误伤
@@ -642,6 +802,7 @@ class SpamFilter:
             self.store.log_block(
                 msg.user_id, msg.name, msg.username,
                 msg.text, norm, d.score, d.reasons, now, d.strong, msg.is_new_user,
+                message_id=msg.message_id, chat_id=msg.chat_id,
             )
 
 
