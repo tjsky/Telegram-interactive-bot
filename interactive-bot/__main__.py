@@ -970,24 +970,24 @@ _HELP_USER = """<b>怎么用</b>
 PS：Bot 有反刷屏和反 SPAM 机制，正常聊天应该不会触发，如果有误触请及时反馈。
 
 <b>命令</b>
-/help — 帮助文档
-/privacy — 隐私协议
-/stop — 停止对话（重新 /start 前都无法对话）
-/start — 开始对话"""
+<code>/help</code> — 帮助文档
+<code>/privacy</code> — 隐私协议
+<code>/stop</code> — 停止对话（重新 <code>/start</code> 前都无法对话）
+<code>/start</code> — 开始对话"""
 
 # 验证码关掉的时候（DISABLE_CAPTCHA=TRUE）这句不能出现，否则是说谎
 _CAPTCHA_LINE = "第一次联系的时候，需要先通过人机验证：正确回复图片里的验证码字符。\n\n"
 
 _HELP_ADMIN = """<b>管理员命令</b>
 
-/help — 帮助文档
-/clear — 在对应的话题里发送：关闭该会话并删除话题
-/broadcast — 回复一条消息再发送：把它广播给全部用户（除非你有广播需求，否则慎用）
-/release_user 用户ID — 解封用户（误判 SPAM、验证码错误次数太多），并把被拦消息补发过来
-/ban 用户ID — 删掉该用户的话题和后台消息并封禁，用来清理已经混进来的广告号
-/block 关键词 — 加一条过滤词，命中即拦。一段时间内广告话术很固定，遇到就加
-/unblock 关键词 — 删掉加错的词
-/blocklist — 查看当前全部过滤词
+<code>/help</code> — 帮助文档
+<code>/clear</code> — 在对应的话题里发送：关闭该会话并删除话题
+<code>/broadcast</code> — 回复一条消息再发送：把它广播给全部用户（除非你有广播需求，否则慎用）
+<code>/release_user 用户ID</code> — 解封用户（误判 SPAM、验证码错误次数太多），并把被拦消息补发过来
+<code>/ban 用户ID</code> — 删掉该用户的话题和后台消息并封禁，用来清理已经混进来的广告号
+<code>/block 关键词</code> — 加一条过滤词，命中即拦。一段时间内广告话术很固定，遇到就加
+<code>/unblock 关键词</code> — 删掉加错的词
+<code>/blocklist</code> — 查看当前全部过滤词
 
 <b>日常操作</b>
 
