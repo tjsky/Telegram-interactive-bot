@@ -143,6 +143,36 @@ def preview_line(text: str, limit: int = 60) -> str:
     return "（无文本）"
 
 
+# 名字里的字母全落在西里尔 / 阿拉伯文字区块内（含补充区块）
+_CYR_RANGES = ((0x0400, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F))
+_ARA_RANGES = (
+    (0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF),
+    (0xFB50, 0xFDFF), (0xFE70, 0xFEFF),
+)
+_FOREIGN_NAME_LABELS = {"cyr": "外文名(西里尔字母)", "ara": "外文名(阿拉伯字母)"}
+
+
+def name_verdict(first_name: str, last_name: str = "") -> str:
+    """名字的字母全部是西里尔或阿拉伯文字时返回拦截理由，否则空串。"""
+    raw = unicodedata.normalize("NFKC", f"{first_name or ''} {last_name or ''}")
+    raw = _INVISIBLE.sub("", raw)
+    letters = [c for c in raw if unicodedata.category(c).startswith("L")]
+    if not letters:
+        return ""
+    kinds = set()
+    for c in letters:
+        cp = ord(c)
+        if any(lo <= cp <= hi for lo, hi in _CYR_RANGES):
+            kinds.add("cyr")
+        elif any(lo <= cp <= hi for lo, hi in _ARA_RANGES):
+            kinds.add("ara")
+        else:
+            kinds.add("other")
+    if len(kinds) == 1:
+        return _FOREIGN_NAME_LABELS.get(kinds.pop(), "")
+    return ""
+
+
 def _tokens(norm_text: str) -> list[str]:
     out: list[str] = []
     for w in re.findall(r"[a-z0-9]+", norm_text):
@@ -506,6 +536,16 @@ class SpamStore:
             )
             self._conn.commit()
 
+    def is_foreign_name_blocked(self, user_id: int) -> bool:
+        """该账号是否有未放行的外文名拦截记录。"""
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT 1 FROM spam_block WHERE user_id=? AND released=0 "
+                "AND reasons LIKE '外文名(%' LIMIT 1",
+                (user_id,),
+            ).fetchone()
+            return row is not None
+
     def held_messages(self, user_id: int, days: int = 7) -> list[sqlite3.Row]:
         """放行时要补发的那些消息：还留着 message_id 的才算。"""
         cutoff = time.time() - days * 86400
@@ -851,7 +891,7 @@ def build_daily_report(store: SpamStore, day: datetime | None = None, limit: int
 
     suspicious = [r for r in rows if _risky(r)]
     if suspicious:
-        lines += ["", "👀 建议复核（分数偏低，可能误封）"]
+        lines += ["", "👀 建议复核（可能误封）"]
         seen = set()
         n = 0
         for r in suspicious:

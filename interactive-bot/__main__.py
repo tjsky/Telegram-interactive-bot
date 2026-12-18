@@ -50,6 +50,7 @@ from . import (
     admin_group_id,
     admin_user_ids,
     app_name,
+    block_foreign_name,
     bot_token,
     disable_captcha,
     is_delete_topic_as_ban_forever,
@@ -70,6 +71,8 @@ from .spam_filter import (
     SpamFilter,
     SpamStore,
     build_daily_report,
+    name_verdict,
+    normalize,
     preview_line,
     strip_links,
 )
@@ -387,6 +390,49 @@ async def _drop_automated(context: ContextTypes.DEFAULT_TYPE, uid: int, reason: 
     await _drop_conversation(context, uid)
 
 
+async def _block_foreign_name(context: ContextTypes.DEFAULT_TYPE, user, msg, label: str) -> None:
+    """名字只由西里尔/阿拉伯字母构成：静默拉黑，首条消息留档，放行时补发。"""
+    uid = user.id
+    text = (msg.text or msg.caption or "") if msg is not None else ""
+    spam_store.log_block(
+        uid,
+        user.full_name or "",
+        user.username or "",
+        text,
+        normalize(text),
+        100,
+        [label],
+        time.time(),
+        True,
+        True,
+        message_id=(msg.message_id if msg is not None else 0),
+        chat_id=(msg.chat.id if msg is not None else 0),
+    )
+    captcha_engine.store.mark_banned(uid)
+    logger.info(f"外文名拦截 uid={uid} name={user.full_name!r}（{label}）")
+    await _drop_conversation(context, uid)
+
+
+async def _name_gate(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    """外文名或已拉黑的未验证账号静默忽略并返回 True；其余返回 False。"""
+    if not block_foreign_name:
+        return False
+    chat = update.effective_chat
+    if chat is not None and getattr(chat, "type", "private") != "private":
+        return False
+    user = update.effective_user
+    uid = user.id
+    if _is_admin(uid) or captcha_engine.is_human(uid):
+        return False
+    if captcha_engine.cooldown_left(uid) < 0:
+        return True
+    label = name_verdict(user.first_name, user.last_name)
+    if not label:
+        return False
+    await _block_foreign_name(context, user, update.message, label)
+    return True
+
+
 def _looks_like_answer(text: str) -> bool:
     """这句话像不像验证码答案。"""
     raw = "".join((text or "").split())
@@ -448,8 +494,9 @@ async def send_challenge(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
     """验证门禁，返回 GATE_* 三种结果之一。"""
-    if disable_captcha:
-        return GATE_PASS
+    # 外文名账号拦在出验证码之前；已验证的老用户在上面就放行了，改名不影响
+    if await _name_gate(update, context):
+        return GATE_STOP
 
     user = update.effective_user
     uid = user.id
@@ -457,13 +504,17 @@ async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
     if captcha_engine.is_human(uid):
         return GATE_PASS
 
-    msg = update.message
-
     # 冷却 / 拉黑检查必须在生成图片之前，否则高频消息会不停刷图
     left = captcha_engine.cooldown_left(uid)
     if left < 0:
         # 已拉黑。回话等于告诉对方"bot 在线且在响应"，只会招来更多刷屏
         return GATE_STOP
+
+    if disable_captcha:
+        return GATE_PASS
+
+    msg = update.message
+
     if left > 0:
         # 冷却期内完全静默：答错那一次已经说了要等多久，之后每条都回一句
         # 就成了给自动化脚本的存活反馈。但"还在提交答案"要记下来 ——
@@ -929,6 +980,8 @@ def _set_stopped(uid: int, value: bool) -> bool:
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _name_gate(update, context):
+        return
     user = update.effective_user
 
     # 从 /stop 恢复
@@ -983,7 +1036,7 @@ _HELP_ADMIN = """<b>管理员命令</b>
 <code>/help</code> — 帮助文档
 <code>/clear</code> — 在对应的话题里发送：关闭该会话并删除话题
 <code>/broadcast</code> — 回复一条消息再发送：把它广播给全部用户（除非你有广播需求，否则慎用）
-<code>/release_user 用户ID</code> — 解封用户（误判 SPAM、验证码错误次数太多），并把被拦消息补发过来
+<code>/release_user 用户ID</code> — 解封用户（误判 SPAM、外文名、验证码错误次数太多），并把被拦消息补发过来
 <code>/ban 用户ID</code> — 删掉该用户的话题和后台消息并封禁，用来清理已经混进来的广告号
 <code>/block 关键词</code> — 加一条过滤词，命中即拦。一段时间内广告话术很固定，遇到就加
 <code>/unblock 关键词</code> — 删掉加错的词
@@ -1023,6 +1076,8 @@ def _help_user_text() -> str:
 
 async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """同一个 /help，按身份给两份不同的文案。"""
+    if await _name_gate(update, context):
+        return
     user = update.effective_user
     admin = _is_admin(user.id)
     # 打一行日志，方便排查身份判定
@@ -1037,10 +1092,14 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def privacy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _name_gate(update, context):
+        return
     await safe_reply(update, _PRIVACY, parse_mode="HTML")
 
 
 async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if await _name_gate(update, context):
+        return
     uid = update.effective_user.id
     _take_buffered(uid)
     _set_stopped(uid, True)
@@ -1204,13 +1263,21 @@ async def release_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if u := s.query(User).filter(User.user_id == uid).first():
             u.message_thread_id = 0
 
+    was_name_block = spam_store.is_foreign_name_blocked(uid)
     sent = await _redeliver_blocked(context, uid)
     spam_store.release_user(uid)
+    if was_name_block:
+        # 名字不会因为放行而变，不标成已通过的话下一条消息会再被拦一次
+        captcha_engine.store.mark_passed(uid, time.time())
     await safe_reply(
         update,
         f"已放行 {uid}：验证状态与冷却已清除，静默已解除。\n"
         + (f"补发了 {sent} 条被拦下的消息。" if sent else "没有需要补发的消息。")
-        + "\n验证前被扣住的那几条，他重新过验证后会自动补发；已随话题删掉的消息找不回来。",
+        + (
+            "\n该账号是外文名误判，已直接标记为已验证，无需再过验证码。"
+            if was_name_block
+            else "\n验证前被扣住的那几条，他重新过验证后会自动补发；已随话题删掉的消息找不回来。"
+        ),
     )
 
 

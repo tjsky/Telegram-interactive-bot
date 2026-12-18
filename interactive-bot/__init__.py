@@ -65,6 +65,7 @@ if not admin_user_ids:
 is_delete_topic_as_ban_forever = os.getenv("DELETE_TOPIC_AS_FOREVER_BAN") == "TRUE"
 is_delete_user_messages = os.getenv("DELETE_USER_MESSAGE_ON_CLEAR_CMD") == "TRUE"
 disable_captcha = os.getenv("DISABLE_CAPTCHA") == "TRUE"
+block_foreign_name = os.getenv("BLOCK_FOREIGN_NAME", "TRUE").strip().upper() != "FALSE"
 # 0 表示不限制
 message_interval = _int_env("MESSAGE_INTERVAL", 5)
 
@@ -78,8 +79,9 @@ logger.info(
     BASE_DIR,
 )
 logger.info(
-    "配置：验证码=%s | 间隔=%ss | 后台群=%s | 管理员 %d 人 %s",
+    "配置：验证码=%s | 外文名拦截=%s | 间隔=%ss | 后台群=%s | 管理员 %d 人 %s",
     "关闭" if disable_captcha else "开启",
+    "关闭" if not block_foreign_name else "开启",
     message_interval,
     admin_group_id,
     len(admin_user_ids),

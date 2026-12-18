@@ -14,7 +14,8 @@ to stop the constant ads and userbot spam.
 - Human verification: 6-character image captcha, answer never stored; the same answer sent to
   several accounts is treated as mass solving
 - Spam filtering: normalise → fingerprint → cross-account duplicates → keywords; hits are dropped
-  silently and summarised once a day at 09:00
+  silently and summarised once a day at 09:00; unverified accounts whose name is entirely Cyrillic
+  or Arabic script are blocked outright
 - Rate limiting: token bucket plus quota; an album counts as one message
 - Commands: `/help` `/privacy` `/stop` `/start`
 
