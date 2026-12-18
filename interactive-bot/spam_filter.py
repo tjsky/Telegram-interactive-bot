@@ -522,6 +522,36 @@ class SpamStore:
             ).fetchone()
             return row[0]
 
+    def stats(self, day_start: float, month_start: float, now: float | None = None) -> dict[str, int]:
+        """拦截统计：今日 / 本月 / 累计，各算条数与账号数；已放行不算。"""
+        now = now or time.time()
+        with self._lock:
+            def _span(since: float) -> tuple[int, int]:
+                row = self._conn.execute(
+                    "SELECT COUNT(*), COUNT(DISTINCT user_id) FROM spam_block "
+                    "WHERE ts>=? AND ts<=? AND released=0",
+                    (since, now),
+                ).fetchone()
+                return int(row[0]), int(row[1])
+
+            today_rows, today_users = _span(day_start)
+            month_rows, month_users = _span(month_start)
+            total_rows, total_users = _span(0.0)
+            domains = self._conn.execute(
+                "SELECT COUNT(*) FROM spam_domain WHERE blacklist=1"
+            ).fetchone()[0]
+            fps = self._conn.execute("SELECT COUNT(*) FROM spam_blacklist").fetchone()[0]
+            return {
+                "today_rows": today_rows,
+                "today_users": today_users,
+                "month_rows": month_rows,
+                "month_users": month_users,
+                "total_rows": total_rows,
+                "total_users": total_users,
+                "blacklist_domains": int(domains),
+                "blacklist_fps": int(fps),
+            }
+
     def release(self, block_id: int) -> None:
         with self._lock:
             self._conn.execute(

@@ -74,6 +74,10 @@ Admin, used in the admin group:
 | `/broadcast` | Reply to a message and send: broadcasts it to all users |
 | `/release_user <ID>` | Lifts the verification cooldown and clears filtering records |
 
+Sending `/start` to the bot in a private chat as an admin shows a status panel:
+uptime, captcha issued/failed counts (total and this month), spam blocks today
+and this month, and the active configuration and rules.
+
 Deleting a topic is the same as closing the conversation with that user; with
 `DELETE_TOPIC_AS_FOREVER_BAN=TRUE` it also permanently bans them.
 

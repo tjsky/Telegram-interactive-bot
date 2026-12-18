@@ -1,11 +1,13 @@
 import asyncio
 import io
 import os
+import platform
 import re
 import time
 import types
 from contextlib import contextmanager
 from datetime import datetime, time as dtime
+from html import escape
 
 import pytz
 from telegram import (
@@ -979,6 +981,94 @@ def _set_stopped(uid: int, value: bool) -> bool:
         return True
 
 
+_STARTED_AT = time.time()
+
+
+def _fmt_duration(seconds: float) -> str:
+    seconds = max(0, int(seconds))
+    d, rem = divmod(seconds, 86400)
+    h, rem = divmod(rem, 3600)
+    m, s = divmod(rem, 60)
+    if d:
+        return f"{d} 天 {h} 小时"
+    if h:
+        return f"{h} 小时 {m} 分"
+    if m:
+        return f"{m} 分 {s} 秒"
+    return f"{s} 秒"
+
+
+def _short_dur(seconds: float) -> str:
+    seconds = int(seconds)
+    for unit, label in ((86400, "d"), (3600, "h"), (60, "m")):
+        if seconds >= unit and seconds % unit == 0:
+            return f"{seconds // unit}{label}"
+    return f"{seconds}s"
+
+
+def _build_status_html(group_title: str = "", group_id: int | None = None) -> str:
+    """管理员 /start 的状态面板：数字全来自运行时与已有库表。"""
+    now = time.time()
+    today = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+    day_start = today.timestamp()
+    month_start = today.replace(day=1).timestamp()
+
+    with db_session() as s:
+        users = s.query(User).count()
+        with_topic = s.query(User).filter(User.message_thread_id > 0).count()
+        stopped = s.query(UserPref).filter(UserPref.stopped == True).count()  # noqa: E712
+
+    cap = captcha_engine.store.stats(month_start)
+    sp = spam_store.stats(day_start, month_start, now)
+    cfg = spam_filter.cfg
+    c_cfg = captcha_engine.cfg
+    kw_n = len(spam_filter.keywords.words())
+    silenced = sum(1 for until in _silenced.values() if until >= now)
+    pending = sum(len(v) for v in _pending.values())
+
+    if disable_captcha:
+        cap_line = "关闭（不建议）"
+    else:
+        ladder = "→".join(_short_dur(x) for x in c_cfg.cooldown_ladder[1:])
+        cap_line = f"开启（{c_cfg.length} 位 · 错 {c_cfg.max_fails} 次拉黑 · 冷却 {ladder}）"
+    if message_interval > 0:
+        limit_line = f"间隔 {message_interval}s · 突发 {_BUCKET_SIZE} 条 · 并发上限 {_BURST_MAX}"
+    else:
+        limit_line = f"间隔不限制 · 突发 {_BUCKET_SIZE} 条 · 并发上限 {_BURST_MAX}"
+
+    started = datetime.fromtimestamp(_STARTED_AT, TZ).strftime("%m-%d %H:%M")
+    group_line = (
+        f"{escape(group_title)}（{group_id}）" if group_title else "未获取"
+    )
+    lines = [
+        "<b>🟢 运行状态</b>",
+        f"运行时长：{_fmt_duration(now - _STARTED_AT)}（{started} 启动）",
+        f"进程：pid {os.getpid()} · Python {platform.python_version()}",
+        "",
+        "<b>👥 用户</b>",
+        f"用户总数：{users} · 已建会话：{with_topic} · 停止接收：{stopped}",
+        f"验证码触发：累计 {cap['issued_total']} 人 · 本月 {cap['issued_month']} 人",
+        f"验证未通过：累计 {cap['failed_total']} 人 · 本月 {cap['failed_month']} 人",
+        f"已验证通过：累计 {cap['passed_total']} 人 · 本月 {cap['passed_month']} 人 · 当前拉黑 {cap['banned_total']} 人",
+        "",
+        "<b>🚫 垃圾拦截</b>",
+        f"今日：{sp['today_rows']} 条 / {sp['today_users']} 人 · 本月：{sp['month_rows']} 条 / {sp['month_users']} 人 · 累计：{sp['total_rows']} 条",
+        f"词表：内置强词 {len(cfg.strong_keywords)} + 弱词 {len(cfg.weak_keywords)} · 自定义 {kw_n} 个",
+        f"黑名单：域名 {sp['blacklist_domains']} · 指纹 {sp['blacklist_fps']} · 当前静默 {silenced} 人 · 待补发 {pending} 条",
+        "",
+        "<b>⚙️ 生效配置</b>",
+        f"人机验证：{cap_line}",
+        f"外文名拦截：{'开启（仅西里尔 / 阿拉伯字母）' if block_foreign_name else '关闭'}",
+        f"限流：{limit_line}",
+        f"配额：{int(quota.window / 60)} 分钟 {quota.max_messages} 条；新号 {int(quota.new_user_window / 60)} 分钟 {quota.new_user_max} 条",
+        f"过滤：关键词 · 跨账号同文 · 域名聚合 · 短串重复 · 链接形态（前 {cfg.early_window} 条）",
+        f"时区：{TZ.zone} · 后台群：{group_line} · 管理员 {len(admin_user_ids)} 人",
+        "",
+        "看词表：<code>/blocklist</code> · 管理命令：<code>/help</code>",
+    ]
+    return "\n".join(lines)
+
+
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if await _name_gate(update, context):
         return
@@ -991,10 +1081,15 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             bg = await context.bot.get_chat(admin_group_id)
             if bg.type in ("supergroup", "group"):
+                try:
+                    panel = _build_status_html(getattr(bg, "title", ""), admin_group_id)
+                except Exception as e:
+                    logger.exception(f"status panel failed: {e}")
+                    panel = "目前配置正确，可以正常使用。"
                 await update.message.reply_html(
-                    f"你好管理员 {user.first_name}({user.id})\n\n"
-                    f"欢迎使用 {app_name}。\n\n"
-                    f"目前配置正确，可以在群组 <b>{bg.title}</b> 中使用。"
+                    f"你好管理员 {user.first_name}({user.id})，"
+                    f"{app_name} 在群组 <b>{escape(getattr(bg, 'title', '') or '')}</b> 中运行正常。\n\n"
+                    + panel
                 )
                 return
         except Exception as e:

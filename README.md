@@ -68,6 +68,8 @@ python -m interactive-bot
 | `/broadcast` | 回复一条消息再发送：广播给全部用户 |
 | `/release_user <ID>` | 解除验证冷却、清除过滤记录 |
 
+管理员私聊 bot 发 `/start` 会显示运行状态面板：运行时长、验证码触发与未通过人数（累计/本月）、今日与本月拦截、当前生效的配置与规则。
+
 直接删话题等于关闭与对应用户的会话，当开启`DELETE_TOPIC_AS_FOREVER_BAN=TRUE` 时会同时触发永久封禁。
 
 ## 数据

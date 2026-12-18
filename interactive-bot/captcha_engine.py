@@ -106,7 +106,10 @@ class ChallengeStore:
         fails       INTEGER NOT NULL DEFAULT 0,
         banned      INTEGER NOT NULL DEFAULT 0,
         last_fail   REAL    NOT NULL DEFAULT 0,
-        passed_at   REAL    NOT NULL DEFAULT 0
+        passed_at   REAL    NOT NULL DEFAULT 0,
+        issued_at   REAL    NOT NULL DEFAULT 0,
+        last_issued REAL    NOT NULL DEFAULT 0,
+        banned_at   REAL    NOT NULL DEFAULT 0
     );
     CREATE TABLE IF NOT EXISTS captcha_issued (
         answer   TEXT    NOT NULL,
@@ -127,10 +130,25 @@ class ChallengeStore:
         if persist_path:
             self._conn = sqlite3.connect(persist_path, check_same_thread=False)
             self._conn.executescript(self._SCHEMA)
+            self._migrate()
             self._conn.commit()
 
         self._mem_state: dict[int, dict] = {}
         self._mem_issued: list[tuple[str, int, float]] = []
+
+    def _migrate(self) -> None:
+        """老库补列；顺手把已通过的老用户回填成已发过验证码，统计才不全是 0。"""
+        cols = {r[1] for r in self._conn.execute("PRAGMA table_info(captcha_state)")}
+        for name in ("issued_at", "last_issued", "banned_at"):
+            if name not in cols:
+                self._conn.execute(
+                    f"ALTER TABLE captcha_state ADD COLUMN {name} REAL NOT NULL DEFAULT 0"
+                )
+        if "issued_at" not in cols:
+            self._conn.execute(
+                "UPDATE captcha_state SET issued_at=passed_at, last_issued=passed_at "
+                "WHERE passed_at>0"
+            )
 
 
     def put_challenge(self, ch: Challenge) -> None:
@@ -195,7 +213,12 @@ class ChallengeStore:
             else:
                 s = self._mem_state.get(user_id)
                 row = (
-                    (s["fails"], s["banned"], s["last_fail"], s["passed_at"])
+                    (
+                        s.get("fails", 0),
+                        s.get("banned", False),
+                        s.get("last_fail", 0.0),
+                        s.get("passed_at", 0.0),
+                    )
                     if s
                     else None
                 )
@@ -215,29 +238,54 @@ class ChallengeStore:
                 )
                 self._conn.commit()
             else:
-                self._mem_state[user_id] = {
-                    "fails": fails,
-                    "banned": banned,
-                    "last_fail": now,
-                    "passed_at": passed_at,
-                }
+                s = self._mem_state.setdefault(user_id, {})
+                s.update(
+                    fails=fails,
+                    banned=banned,
+                    last_fail=now,
+                    passed_at=passed_at,
+                )
             return fails
 
-    def mark_banned(self, user_id: int) -> None:
+    def mark_issued(self, user_id: int, now: float) -> None:
+        """记下发过验证码：累计/本月触发人数都靠这两列。"""
         with self._lock:
-            fails, _, last_fail, passed_at = self.get_state(user_id)
             if self._conn:
                 self._conn.execute(
-                    "INSERT INTO captcha_state(user_id, fails, banned, last_fail, passed_at) "
-                    "VALUES(?,?,1,?,?) ON CONFLICT(user_id) DO UPDATE SET banned=1",
-                    (user_id, fails, last_fail, passed_at),
+                    "INSERT INTO captcha_state(user_id, issued_at, last_issued) VALUES(?,?,?) "
+                    "ON CONFLICT(user_id) DO UPDATE SET "
+                    "issued_at=CASE WHEN issued_at=0 THEN excluded.issued_at ELSE issued_at END, "
+                    "last_issued=excluded.last_issued",
+                    (user_id, now, now),
                 )
                 self._conn.commit()
             else:
-                self._mem_state.setdefault(
+                s = self._mem_state.setdefault(user_id, {})
+                if not s.get("issued_at"):
+                    s["issued_at"] = now
+                s["last_issued"] = now
+
+    def mark_banned(self, user_id: int) -> None:
+        now = time.time()
+        with self._lock:
+            fails, banned, last_fail, passed_at = self.get_state(user_id)
+            if self._conn:
+                self._conn.execute(
+                    "INSERT INTO captcha_state(user_id, fails, banned, last_fail, passed_at, banned_at) "
+                    "VALUES(?,?,1,?,?,?) ON CONFLICT(user_id) DO UPDATE SET banned=1, "
+                    "banned_at=CASE WHEN banned=0 THEN excluded.banned_at ELSE banned_at END",
+                    (user_id, fails, last_fail, passed_at, now),
+                )
+                self._conn.commit()
+            else:
+                s = self._mem_state.setdefault(
                     user_id,
                     {"fails": fails, "banned": False, "last_fail": last_fail, "passed_at": passed_at},
-                )["banned"] = True
+                )
+                s.setdefault("banned", False)
+                if not s["banned"]:
+                    s["banned_at"] = now
+                s["banned"] = True
 
     def mark_passed(self, user_id: int, now: float) -> None:
         with self._lock:
@@ -251,24 +299,89 @@ class ChallengeStore:
                 )
                 self._conn.commit()
             else:
-                self._mem_state[user_id] = {
-                    "fails": 0,
-                    "banned": banned,
-                    "last_fail": last_fail,
-                    "passed_at": now,
-                }
+                s = self._mem_state.setdefault(user_id, {})
+                s.update(
+                    fails=0,
+                    banned=banned,
+                    last_fail=last_fail,
+                    passed_at=now,
+                )
 
     def reset(self, user_id: int) -> None:
         """管理员放行时调用：清掉失败计数、封禁标记和当前挑战。"""
         with self._lock:
             self._challenges.pop(user_id, None)
             if self._conn:
+                # 不删行：issued_at 留着，累计/本月统计才不会因为放行而倒退
                 self._conn.execute(
-                    "DELETE FROM captcha_state WHERE user_id=?", (user_id,)
+                    "UPDATE captcha_state SET fails=0, banned=0, last_fail=0, "
+                    "passed_at=0, banned_at=0 WHERE user_id=?",
+                    (user_id,),
                 )
                 self._conn.commit()
             else:
-                self._mem_state.pop(user_id, None)
+                s = self._mem_state.get(user_id)
+                if s:
+                    s.update(fails=0, banned=False, last_fail=0.0, passed_at=0.0, banned_at=0.0)
+
+    def stats(self, month_start: float) -> dict[str, int]:
+        """验证码人数统计：触发 / 通过 / 未通过 / 拉黑，各含累计与本月。"""
+        with self._lock:
+            if self._conn:
+                def _n(sql: str, args: tuple = ()) -> int:
+                    return self._conn.execute(sql, args).fetchone()[0]
+
+                return {
+                    "issued_total": _n("SELECT COUNT(*) FROM captcha_state WHERE issued_at>0"),
+                    "issued_month": _n(
+                        "SELECT COUNT(*) FROM captcha_state WHERE issued_at>0 AND last_issued>=?",
+                        (month_start,),
+                    ),
+                    "passed_total": _n(
+                        "SELECT COUNT(*) FROM captcha_state WHERE passed_at>0 AND banned=0"
+                    ),
+                    "passed_month": _n(
+                        "SELECT COUNT(*) FROM captcha_state "
+                        "WHERE passed_at>=? AND banned=0",
+                        (month_start,),
+                    ),
+                    "failed_total": _n(
+                        "SELECT COUNT(*) FROM captcha_state WHERE issued_at>0 AND passed_at=0"
+                    ),
+                    "failed_month": _n(
+                        "SELECT COUNT(*) FROM captcha_state "
+                        "WHERE issued_at>0 AND passed_at=0 AND last_issued>=?",
+                        (month_start,),
+                    ),
+                    "banned_total": _n("SELECT COUNT(*) FROM captcha_state WHERE banned=1"),
+                    "banned_month": _n(
+                        "SELECT COUNT(*) FROM captcha_state WHERE banned=1 AND banned_at>=?",
+                        (month_start,),
+                    ),
+                }
+            rows = [s for s in self._mem_state.values() if s.get("issued_at")]
+            return {
+                "issued_total": len(rows),
+                "issued_month": sum(1 for s in rows if s.get("last_issued", 0) >= month_start),
+                "passed_total": sum(
+                    1 for s in rows if s.get("passed_at", 0) > 0 and not s.get("banned")
+                ),
+                "passed_month": sum(
+                    1
+                    for s in rows
+                    if s.get("passed_at", 0) >= month_start and not s.get("banned")
+                ),
+                "failed_total": sum(1 for s in rows if not s.get("passed_at", 0)),
+                "failed_month": sum(
+                    1
+                    for s in rows
+                    if not s.get("passed_at", 0) and s.get("last_issued", 0) >= month_start
+                ),
+                "banned_total": sum(1 for s in rows if s.get("banned")),
+                "banned_month": sum(
+                    1 for s in rows if s.get("banned") and s.get("banned_at", 0) >= month_start
+                ),
+            }
 
 
     def record_issued(self, answer: str, user_id: int, now: float) -> None:
@@ -520,6 +633,7 @@ class CaptchaEngine:
         )
         self.store.put_challenge(ch)
         self.store.record_issued(answer, user_id, now)
+        self.store.mark_issued(user_id, now)
         return ch
 
     def verify(self, user_id: int, token: str, index: int) -> VerifyResult:
