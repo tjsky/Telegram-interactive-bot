@@ -175,6 +175,8 @@ assets/*.sqlite3-shm
 assets/*.pickle
 assets/*.lock
 assets/*.pid
+# 线上工作词表：首次启动由 keywords_example.txt 生成，不入库、不进发布包
+assets/keywords.txt
 log.txt
 
 # 引擎自测（python interactive-bot/captcha_engine.py）产出的样张

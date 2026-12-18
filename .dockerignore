@@ -14,6 +14,8 @@ assets/*.sqlite3-shm
 assets/*.pickle
 assets/*.lock
 assets/*.pid
+# 工作词表不进镜像，容器首次启动由 keywords_example.txt 生成到挂载卷
+assets/keywords.txt
 log.txt
 interactive-bot/preview/
 .vscode/

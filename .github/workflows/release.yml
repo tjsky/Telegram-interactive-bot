@@ -39,10 +39,10 @@ jobs:
           LIST="$(unzip -l "dist/$NAME.zip")"
           for f in interactive-bot/__main__.py interactive-bot/captcha_engine.py \
                    db/model.py fonts/Inter-Bold.otf requirements.txt .env_example \
-                   DEPLOY.md dockerfile .dockerignore; do
+                   assets/keywords_example.txt DEPLOY.md dockerfile .dockerignore; do
             echo "$LIST" | grep -q " $NAME/$f" || { echo "发布包缺少 $f"; exit 1; }
           done
-          if echo "$LIST" | grep -Eq "\.git/|/\.env$|log\.txt|\.github/|README\.en\.md"; then
+          if echo "$LIST" | grep -Eq "\.git/|/\.env$|log\.txt|\.github/|README\.en\.md|/assets/keywords\.txt$"; then
             echo "发布包混进了不该发的文件"; exit 1
           fi
 

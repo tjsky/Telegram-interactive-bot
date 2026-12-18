@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import shutil
 import sqlite3
 import threading
 import time
@@ -617,7 +618,24 @@ class UserKeywords:
         self._words: tuple[str, ...] = ()
         self._mtime = -1.0
         self._next_check = 0.0
+        self._seed_if_missing()
         self.reload(force=True)
+
+    def _seed_if_missing(self) -> None:
+        """首次运行从示例复制；已存在就不动，升级不会覆盖线上词表。"""
+        if os.path.exists(self.path):
+            return
+        example = os.path.join(
+            os.path.dirname(os.path.abspath(self.path)), "keywords_example.txt"
+        )
+        try:
+            os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+            if os.path.exists(example):
+                shutil.copyfile(example, self.path)
+            else:
+                open(self.path, "a", encoding="utf-8").close()
+        except OSError:
+            pass
 
     def reload(self, force: bool = False) -> None:
         now = time.time()
@@ -656,6 +674,8 @@ class UserKeywords:
             return "不能包含换行"
         if w in self.words():
             return "已经在列表里了"
+        # 文件可能在运行中被删掉：先补回模板，再追加，避免丢掉注释头
+        self._seed_if_missing()
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(w + "\n")
         self.reload(force=True)
