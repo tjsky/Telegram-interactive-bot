@@ -1,5 +1,6 @@
 import asyncio
 import io
+import math
 import os
 import platform
 import re
@@ -1006,8 +1007,56 @@ def _short_dur(seconds: float) -> str:
     return f"{seconds}s"
 
 
+def _basic_status_line(seconds: float, for_admin: bool = False) -> str:
+    if for_admin:
+        return f"🟢 服务正常 · 已运行 {_fmt_duration(seconds)}"
+    # 普通用户只给天数，向上取整且至少 1 天，不暴露精确启动时间
+    days = max(1, math.ceil(max(0.0, seconds) / 86400))
+    return f"🟢 服务正常 · 已运行 {days} 天"
+
+
+def _path_size(path: str) -> int:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return 0
+
+
+def _sqlite_size(path: str) -> int:
+    # SQLite 开了 WAL 时真实占用在 -wal/-shm 里，只算主文件会少算
+    return sum(_path_size(path + suffix) for suffix in ("", "-wal", "-shm"))
+
+
+def _fmt_bytes(n: int) -> str:
+    if n < 1024:
+        return f"{n} B"
+    value = float(n)
+    for unit in ("KB", "MB", "GB"):
+        value /= 1024.0
+        if value < 1024 or unit == "GB":
+            return f"{value:.1f} {unit}"
+    return f"{value:.1f} GB"
+
+
+def _storage_summary() -> tuple[str, str]:
+    log_paths = [os.path.join(BASE_DIR, f"log.txt{s}") for s in ("", ".1", ".2", ".3")]
+    log_files = [p for p in log_paths if os.path.exists(p)]
+    log_total = sum(_path_size(p) for p in log_files)
+
+    main_db = _sqlite_size(os.path.join(ASSETS_DIR, "db.sqlite3"))
+    spam_db = _sqlite_size(spam_store.path)
+    captcha_db = _sqlite_size(os.path.join(ASSETS_DIR, "captcha.db"))
+    db_total = main_db + spam_db + captcha_db
+    log_text = f"{_fmt_bytes(log_total)}（{len(log_files)} 个文件）"
+    db_text = (
+        f"{_fmt_bytes(db_total)}（主库 {_fmt_bytes(main_db)} · "
+        f"spam {_fmt_bytes(spam_db)} · captcha {_fmt_bytes(captcha_db)}）"
+    )
+    return log_text, db_text
+
+
 def _build_status_html(group_title: str = "", group_id: int | None = None) -> str:
-    """管理员 /start 的状态面板：数字全来自运行时与已有库表。"""
+    """管理员 /status 的完整状态面板。"""
     now = time.time()
     today = datetime.now(TZ).replace(hour=0, minute=0, second=0, microsecond=0)
     day_start = today.timestamp()
@@ -1026,6 +1075,16 @@ def _build_status_html(group_title: str = "", group_id: int | None = None) -> st
     silenced = sum(1 for until in _silenced.values() if until >= now)
     pending = sum(len(v) for v in _pending.values())
 
+    def _rate(passed: int, failed: int) -> str:
+        total = passed + failed
+        return f"{round(passed * 100 / total)}%（{passed}/{total}）" if total else "—"
+
+    rate_line = (
+        f"验证通过率：累计 {_rate(cap['passed_total'], cap['failed_total'])} · "
+        f"本月 {_rate(cap['passed_month'], cap['failed_month'])}"
+    )
+    log_text, db_text = _storage_summary()
+
     if disable_captcha:
         cap_line = "关闭（不建议）"
     else:
@@ -1041,15 +1100,17 @@ def _build_status_html(group_title: str = "", group_id: int | None = None) -> st
         f"{escape(group_title)}（{group_id}）" if group_title else "未获取"
     )
     lines = [
-        "<b>🟢 运行状态</b>",
+        "<b>📊 运行状态</b>",
         f"运行时长：{_fmt_duration(now - _STARTED_AT)}（{started} 启动）",
         f"进程：pid {os.getpid()} · Python {platform.python_version()}",
+        f"存储：日志 {log_text} · 数据库 {db_text}",
         "",
         "<b>👥 用户</b>",
         f"用户总数：{users} · 已建会话：{with_topic} · 停止接收：{stopped}",
         f"验证码触发：累计 {cap['issued_total']} 人 · 本月 {cap['issued_month']} 人",
         f"验证未通过：累计 {cap['failed_total']} 人 · 本月 {cap['failed_month']} 人",
         f"已验证通过：累计 {cap['passed_total']} 人 · 本月 {cap['passed_month']} 人 · 当前拉黑 {cap['banned_total']} 人",
+        rate_line,
         "",
         "<b>🚫 垃圾拦截</b>",
         f"今日：{sp['today_rows']} 条 / {sp['today_users']} 人 · 本月：{sp['month_rows']} 条 / {sp['month_users']} 人 · 累计：{sp['total_rows']} 条",
@@ -1064,7 +1125,7 @@ def _build_status_html(group_title: str = "", group_id: int | None = None) -> st
         f"过滤：关键词 · 跨账号同文 · 域名聚合 · 短串重复 · 链接形态（前 {cfg.early_window} 条）",
         f"时区：{TZ.zone} · 后台群：{group_line} · 管理员 {len(admin_user_ids)} 人",
         "",
-        "看词表：<code>/blocklist</code> · 管理命令：<code>/help</code>",
+        "数据为查询时的实时快照 · 看词表：<code>/blocklist</code> · 管理命令：<code>/help</code>",
     ]
     return "\n".join(lines)
 
@@ -1081,15 +1142,11 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             bg = await context.bot.get_chat(admin_group_id)
             if bg.type in ("supergroup", "group"):
-                try:
-                    panel = _build_status_html(getattr(bg, "title", ""), admin_group_id)
-                except Exception as e:
-                    logger.exception(f"status panel failed: {e}")
-                    panel = "目前配置正确，可以正常使用。"
                 await update.message.reply_html(
-                    f"你好管理员 {user.first_name}({user.id})，"
-                    f"{app_name} 在群组 <b>{escape(getattr(bg, 'title', '') or '')}</b> 中运行正常。\n\n"
-                    + panel
+                    f"你好管理员 {user.first_name}({user.id})\n\n"
+                    f"{_basic_status_line(time.time() - _STARTED_AT, for_admin=True)}\n"
+                    f"后台群：{escape(getattr(bg, 'title', '') or '')}（连接正常）\n"
+                    f"完整状态面板：<code>/status</code>"
                 )
                 return
         except Exception as e:
@@ -1104,8 +1161,36 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     await update.message.reply_html(
         f"{'已恢复接收 ✅\n\n' if resumed else ''}"
-        f"{mention_html(user.id, user.full_name)} 你好：\n\n{welcome_message}"
+        f"{mention_html(user.id, user.full_name)} 你好：\n\n{welcome_message}\n\n"
+        f"{_basic_status_line(time.time() - _STARTED_AT)}"
     )
+
+
+async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """管理员专用完整状态面板；普通用户和其它群聊静默忽略。"""
+    user = update.effective_user
+    chat = update.effective_chat
+    if not _is_admin(user.id):
+        return
+    if chat is not None and chat.type != "private" and chat.id != admin_group_id:
+        return
+
+    title = ""
+    if chat is not None and chat.id == admin_group_id:
+        title = getattr(chat, "title", "") or ""
+    if not title:
+        try:
+            bg = await context.bot.get_chat(admin_group_id)
+            title = getattr(bg, "title", "") or ""
+        except Exception as e:
+            logger.info(f"status group title failed: {e}")
+    try:
+        panel = _build_status_html(title, admin_group_id)
+    except Exception as e:
+        logger.exception(f"status panel failed: {e}")
+        await update.message.reply_html("⚠️ 状态读取失败，请查看日志。")
+        return
+    await update.message.reply_html(panel)
 
 
 # 文案分两份：管理命令只出现在 _HELP_ADMIN
@@ -1129,6 +1214,7 @@ _CAPTCHA_LINE = "第一次联系的时候，需要先通过人机验证：正确
 _HELP_ADMIN = """<b>管理员命令</b>
 
 <code>/help</code> — 帮助文档
+<code>/status</code> — 查看完整运行状态（运行时长、验证与拦截统计、存储大小、生效配置）
 <code>/clear</code> — 在对应的话题里发送：关闭该会话并删除话题
 <code>/broadcast</code> — 回复一条消息再发送：把它广播给全部用户（除非你有广播需求，否则慎用）
 <code>/release_user 用户ID</code> — 解封用户（误判 SPAM、外文名、验证码错误次数太多），并把被拦消息补发过来
@@ -2077,6 +2163,7 @@ _USER_COMMANDS = [
 ]
 
 _ADMIN_GROUP_COMMANDS = _USER_COMMANDS + [
+    BotCommand("status", "查看完整运行状态"),
     BotCommand("clear", "在话题里发送：关闭会话并删除话题"),
     BotCommand("broadcast", "回复一条消息发送：广播给全部用户"),
     BotCommand("release_user", "放行用户：/release_user 用户ID"),
@@ -2084,6 +2171,11 @@ _ADMIN_GROUP_COMMANDS = _USER_COMMANDS + [
     BotCommand("block", "加过滤词：/block 关键词"),
     BotCommand("unblock", "删过滤词：/unblock 关键词"),
     BotCommand("blocklist", "查看当前过滤词"),
+]
+
+# 管理员私聊时输入框里也多一个 /status，普通用户看不到
+_ADMIN_PRIVATE_COMMANDS = _USER_COMMANDS + [
+    BotCommand("status", "查看完整运行状态"),
 ]
 
 
@@ -2099,6 +2191,14 @@ async def post_init(application):
         )
     except Exception as e:
         logger.info(f"后台群命令菜单未生效: {e}")
+
+    for aid in admin_user_ids:
+        try:
+            await application.bot.set_my_commands(
+                _ADMIN_PRIVATE_COMMANDS, scope=BotCommandScopeChat(chat_id=aid)
+            )
+        except Exception as e:
+            logger.info(f"管理员 {aid} 私聊命令菜单未生效: {e}")
 
 
 _LOCK_FH = None
@@ -2171,6 +2271,8 @@ if __name__ == "__main__":
     )
 
     application.add_handler(CommandHandler("start", start, filters.ChatType.PRIVATE))
+    # /status 不挂位置过滤器：普通用户私聊与其他群在函数内部静默忽略
+    application.add_handler(CommandHandler("status", status_cmd))
     # /help 不限私聊：管理员在话题里也能随手查，回复会跟到同一个话题
     application.add_handler(CommandHandler("help", help_cmd))
     application.add_handler(CommandHandler("privacy", privacy_cmd, filters.ChatType.PRIVATE))

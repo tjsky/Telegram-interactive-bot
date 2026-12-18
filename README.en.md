@@ -73,10 +73,11 @@ Admin, used in the admin group:
 | `/clear` | Send inside a topic: closes the conversation and deletes the topic |
 | `/broadcast` | Reply to a message and send: broadcasts it to all users |
 | `/release_user <ID>` | Lifts the verification cooldown and clears filtering records |
+| `/status` | Full status panel (captcha pass rate, block stats, log/DB sizes, active config) |
 
-Sending `/start` to the bot in a private chat as an admin shows a status panel:
-uptime, captcha issued/failed counts (total and this month), spam blocks today
-and this month, and the active configuration and rules.
+As an admin, `/start` in a private chat shows basic status (service up, uptime,
+admin group connection); for regular users it shows the welcome message plus
+"service up · running for N days" (rounded up, minimum 1 day).
 
 Deleting a topic is the same as closing the conversation with that user; with
 `DELETE_TOPIC_AS_FOREVER_BAN=TRUE` it also permanently bans them.
