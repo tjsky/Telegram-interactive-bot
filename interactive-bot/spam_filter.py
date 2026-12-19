@@ -702,6 +702,8 @@ class MsgInfo:
     has_media: bool = False
     message_id: int = 0           # 放行时按它把原文补发回去
     chat_id: int = 0
+    links: tuple[str, ...] = ()   # 隐藏链接（text_link 实体），不在 text 里
+    external_reply: bool = False  # 回复了会话外的消息（正常私聊不可能出现）
 
 
 @dataclass
@@ -748,9 +750,25 @@ class SpamFilter:
         cfg = self.cfg
         now = time.time()
         raw = msg.text or ""
+        if msg.links:
+            raw = "\n".join([raw, *msg.links]) if raw else "\n".join(msg.links)
         norm = normalize(raw)
+        norm_name = normalize(msg.name or "")
         d = Decision(block=False, first_line=preview_line(raw))
         seen = self.store.bump_seen(msg.user_id, now)
+
+        # 回复的目标不在当前私聊里：正常用户只能回复会话内消息，这是构造出来夹带广告的
+        if msg.external_reply:
+            d.block = True
+            d.score = 100
+            d.strong = True
+            d.reasons = ["引用会话外消息"]
+            self.store.log_block(
+                msg.user_id, msg.name, msg.username,
+                msg.text, norm, d.score, d.reasons, now, True, msg.is_new_user,
+                message_id=msg.message_id, chat_id=msg.chat_id,
+            )
+            return d
 
         if not norm:
             return d  # 纯媒体/纯表情，交给别的手段
@@ -793,14 +811,18 @@ class SpamFilter:
             strong = True
             reasons.append(f"跨账号同文×{len(dup_users) + 1}")
 
-        # 强词/弱词分开算，单个弱词只加分
-        sh = [k for k in cfg.strong_keywords if k in norm]
+        # 强词/弱词分开算，单个弱词只加分；昵称带广告词同样是强信号
+        sh = [k for k in cfg.strong_keywords if k in norm or k in norm_name]
         wh = [k for k in cfg.weak_keywords if k in norm]
 
         if sh:
             score += cfg.strong_keyword_score
             strong = True
-            reasons.append("强关键词(" + ",".join(sh[:4]) + ")")
+            reasons.append(
+                "强关键词("
+                + ",".join(k if k in norm else k + "@昵称" for k in sh[:4])
+                + ")"
+            )
 
         if len(wh) >= 2:
             score += cfg.weak_keyword_score_multi
@@ -810,11 +832,15 @@ class SpamFilter:
             score += cfg.weak_keyword_score
             reasons.append("弱关键词(%s)" % wh[0])
 
-        uk = [w for w in self.keywords.words() if w in norm]
+        uk = [w for w in self.keywords.words() if w in norm or w in norm_name]
         if uk:
             score += cfg.user_keyword_score
             strong = True
-            reasons.append("自定义词(" + ",".join(uk[:3]) + ")")
+            reasons.append(
+                "自定义词("
+                + ",".join(w if w in norm else w + "@昵称" for w in uk[:3])
+                + ")"
+            )
 
         if reps >= cfg.repeat_hit:
             score += 100

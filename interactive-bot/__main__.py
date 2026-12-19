@@ -1738,6 +1738,36 @@ async def forwarding_message_u2a(update: Update, context: ContextTypes.DEFAULT_T
             _inflight.pop(uid, None)
 
 
+def _text_links(msg) -> tuple[str, ...]:
+    """text_link 的目标 URL 不在 text 里，不取出来等于看不见这个链接。"""
+    out: list[str] = []
+    ents = (
+        *tuple(getattr(msg, "entities", None) or ()),
+        *tuple(getattr(msg, "caption_entities", None) or ()),
+    )
+    for ent in ents:
+        if getattr(ent, "type", "") == "text_link":
+            url = getattr(ent, "url", None)
+            if url:
+                out.append(url)
+    return tuple(dict.fromkeys(out))
+
+
+def _is_external_reply(msg) -> bool:
+    """回复了当前私聊之外的会话/故事：正常用户做不到，只能是构造消息夹带外部广告。"""
+    if getattr(msg, "external_reply", None) is not None:
+        return True
+    if getattr(msg, "reply_to_story", None) is not None:
+        return True
+    rep = getattr(msg, "reply_to_message", None)
+    if rep is not None:
+        rc = getattr(getattr(rep, "chat", None), "id", None)
+        mc = getattr(getattr(msg, "chat", None), "id", None)
+        if rc is not None and mc is not None and rc != mc:
+            return True
+    return False
+
+
 async def _handle_u2a(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1758,6 +1788,26 @@ async def _handle_u2a(
 
     if context.user_data.get("shadow_banned"):
         logger.info(f"shadow-banned {uid} dropped")
+        return
+
+    # 引用会话外消息直接拦，放在验证码之前：这种消息本身就是构造出来的，不用给反馈
+    if _is_external_reply(msg):
+        verdict = spam_filter.check(
+            MsgInfo(
+                user_id=uid,
+                text=msg.text or msg.caption or "",
+                name=user.full_name,
+                username=user.username or "",
+                is_new_user=not user_exists(uid),
+                message_id=msg.id,
+                chat_id=update.effective_chat.id,
+                links=_text_links(msg),
+                external_reply=True,
+            )
+        )
+        logger.info(
+            f"blocked uid={uid} score={verdict.score} {verdict.reasons}"
+        )
         return
 
     # 只对已验证用户整形；相册整组跳过，靠定时任务合并
@@ -1802,6 +1852,7 @@ async def _handle_u2a(
             has_media=msg.effective_attachment is not None,
             message_id=msg.id,
             chat_id=update.effective_chat.id,
+            links=_text_links(msg),
         )
     )
 
@@ -2062,6 +2113,8 @@ async def on_edited_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             name=user.full_name,
             username=user.username or "",
             is_new_user=False,
+            links=_text_links(msg),
+            external_reply=_is_external_reply(msg),
         )
     )
     if verdict.block:
