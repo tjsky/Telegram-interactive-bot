@@ -248,7 +248,7 @@ class FilterConfig:
         # 广告话术：出现在正常咨询里的概率极低
         "日赚", "月入", "躺赚", "稳赚", "刷单", "返利", "博彩", "菠菜",
         "棋牌", "裸聊", "约炮", "外围", "办证", "代开", "下款", "涨粉",
-        "引流", "解封", "招商加盟", "高额返点",
+        "引流", "解封", "招商加盟", "高额返点", "包养", "bao养",
         # 卖自动化工具（过验证 / 群发 / 养号）
         "群发器", "群控", "云控", "养号", "接码", "打码平台",
         "批量加群", "自动加群", "群发软件", "过验证版",
@@ -261,7 +261,7 @@ class FilterConfig:
         # 边缘词
         "兼职", "代理", "推广", "广告", "降价", "贷款", "发票", "彩票", "同城",
         # 引流话术：用户自己也会说"过验证失败"，只能算弱信号
-        "群发", "加群", "过验证", "频道主",
+        "群发", "加群", "过验证", "频道主", "联系飞机",
     )
     strong_keyword_score: int = 55      # 单个强词就够阈值
     weak_keyword_score: int = 15        # 单个弱词只是加分
@@ -297,6 +297,8 @@ class FilterConfig:
 
     # 链接 + @ + 按钮 合计超过这个数直接拦：正常私聊不会一次发一堆
     density_limit: int = 2
+    # 单条消息的会员专属自定义 Emoji 数量上限，超过直接拦
+    custom_emoji_limit: int = 10
 
 
 class SpamStore:
@@ -761,6 +763,7 @@ class MsgInfo:
     risky_types: tuple[str, ...] = ()  # 正常用户不会发的消息类型
     mentions: int = 0             # @ 数量（含 text_mention 实体）
     buttons: int = 0              # 按钮数量
+    custom_emojis: int = 0        # 会员专属自定义 Emoji 实体数量（含 checklist 内）
 
 
 @dataclass
@@ -832,6 +835,20 @@ class SpamFilter:
             d.score = 100
             d.strong = True
             d.reasons = ["异常消息类型(" + ",".join(msg.risky_types[:3]) + ")"]
+            if msg.custom_emojis > cfg.custom_emoji_limit:
+                d.reasons.append(f"高密度自定义Emoji×{msg.custom_emojis}")
+            self.store.log_block(
+                msg.user_id, msg.name, msg.username,
+                msg.text, norm, d.score, d.reasons, now, True, msg.is_new_user,
+                message_id=msg.message_id, chat_id=msg.chat_id,
+            )
+            return d
+
+        if msg.custom_emojis > cfg.custom_emoji_limit:
+            d.block = True
+            d.score = 100
+            d.strong = True
+            d.reasons = [f"高密度自定义Emoji×{msg.custom_emojis}"]
             self.store.log_block(
                 msg.user_id, msg.name, msg.username,
                 msg.text, norm, d.score, d.reasons, now, True, msg.is_new_user,

@@ -16,8 +16,9 @@ to stop the constant ads and userbot spam.
 - Spam filtering: normalise → fingerprint → cross-account duplicates → keywords (display name
   included); hits are dropped silently and summarised once a day at 09:00; unverified accounts whose
   name is entirely Cyrillic or Arabic script are blocked outright; replies to messages outside the
-  private chat (forged quote smuggling), unusual message types (contact cards, stories, giveaways,
-  etc.) and messages with more than 2 links/@mentions/buttons combined are blocked on arrival
+  private chat (forged quote smuggling), unusual message types (contact cards, stories, checklists,
+  giveaways, etc.), messages with more than 2 links/@mentions/buttons combined, and messages with
+  more than 10 Premium custom emojis are blocked on arrival
 - Rate limiting: token bucket plus quota; an album counts as one message
 - Commands: `/help` `/privacy` `/stop` `/start`
 

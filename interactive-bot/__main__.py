@@ -1861,15 +1861,53 @@ _RISKY_MSG_FIELDS = (
     ("invoice", "账单消息"),
     ("paid_media", "付费媒体"),
     ("game", "游戏消息"),
+    ("checklist", "清单消息"),
 )
+
+
+def _msg_field(msg, name):
+    """PTB 未建模的新字段（如 checklist）只出现在 api_kwargs 里。"""
+    val = getattr(msg, name, None)
+    if val is not None:
+        return val
+    kw = getattr(msg, "api_kwargs", None)
+    # api_kwargs 在 PTB 里是 mappingproxy，不能用 isinstance(dict) 判断
+    return kw.get(name) if hasattr(kw, "get") else None
 
 
 def _risky_types(msg) -> tuple[str, ...]:
     out: list[str] = []
     for attr, label in _RISKY_MSG_FIELDS:
-        if getattr(msg, attr, None) is not None and label not in out:
+        if _msg_field(msg, attr) is not None and label not in out:
             out.append(label)
     return tuple(out)
+
+
+def _custom_emoji_count(msg) -> int:
+    """会员专属自定义 Emoji 数量；checklist 的标题和任务实体不在 Message.entities 里。"""
+
+    def etype(ent) -> str:
+        t = ent.get("type", "") if isinstance(ent, dict) else getattr(ent, "type", "")
+        return getattr(t, "value", t) or ""
+
+    def count(ents) -> int:
+        return sum(1 for e in (ents or ()) if etype(e) == "custom_emoji")
+
+    n = count(getattr(msg, "entities", None)) + count(
+        getattr(msg, "caption_entities", None)
+    )
+    ck = _msg_field(msg, "checklist")
+    if ck:
+        if isinstance(ck, dict):
+            n += count(ck.get("title_entities"))
+            for task in ck.get("tasks") or ():
+                if isinstance(task, dict):
+                    n += count(task.get("text_entities"))
+        else:
+            n += count(getattr(ck, "title_entities", None))
+            for task in getattr(ck, "tasks", None) or ():
+                n += count(getattr(task, "text_entities", None))
+    return n
 
 
 def _mention_count(msg) -> int:
@@ -1942,6 +1980,7 @@ async def _handle_u2a(
                 risky_types=risky,
                 mentions=_mention_count(msg),
                 buttons=_button_count(msg),
+                custom_emojis=_custom_emoji_count(msg),
             )
         )
         logger.info(
@@ -1994,6 +2033,7 @@ async def _handle_u2a(
             links=_text_links(msg),
             mentions=_mention_count(msg),
             buttons=_button_count(msg),
+            custom_emojis=_custom_emoji_count(msg),
         )
     )
 
@@ -2259,6 +2299,7 @@ async def on_edited_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             risky_types=_risky_types(msg),
             mentions=_mention_count(msg),
             buttons=_button_count(msg),
+            custom_emojis=_custom_emoji_count(msg),
         )
     )
     if verdict.block:
