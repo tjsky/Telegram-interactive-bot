@@ -34,6 +34,8 @@ _URL = re.compile(
 )
 
 _DOMAIN = re.compile(r"(?i)(?:https?://)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)")
+# @username（排除邮箱和 @@）；text_mention 实体另行计数
+_MENTION = re.compile(r"(?<![\w@])@[A-Za-z0-9_]{3,}")
 
 # t.me 官方分享参数；其余参数名是客户端不会生成的
 _TME_HOSTS = ("t.me", "telegram.me", "telegram.dog")
@@ -292,6 +294,9 @@ class FilterConfig:
     early_window: int = 2
     score_long_text: int = 15       # >500 字
     score_no_username: int = 8      # 无 username（弱信号，中国用户很常见）
+
+    # 链接 + @ + 按钮 合计超过这个数直接拦：正常私聊不会一次发一堆
+    density_limit: int = 2
 
 
 class SpamStore:
@@ -705,6 +710,9 @@ class MsgInfo:
     chat_id: int = 0
     links: tuple[str, ...] = ()   # 隐藏链接（text_link 实体），不在 text 里
     external_reply: bool = False  # 回复了会话外的消息（正常私聊不可能出现）
+    risky_types: tuple[str, ...] = ()  # 正常用户不会发的消息类型
+    mentions: int = 0             # @ 数量（含 text_mention 实体）
+    buttons: int = 0              # 按钮数量
 
 
 @dataclass
@@ -764,6 +772,36 @@ class SpamFilter:
             d.score = 100
             d.strong = True
             d.reasons = ["引用会话外消息"]
+            self.store.log_block(
+                msg.user_id, msg.name, msg.username,
+                msg.text, norm, d.score, d.reasons, now, True, msg.is_new_user,
+                message_id=msg.message_id, chat_id=msg.chat_id,
+            )
+            return d
+
+        if msg.risky_types:
+            d.block = True
+            d.score = 100
+            d.strong = True
+            d.reasons = ["异常消息类型(" + ",".join(msg.risky_types[:3]) + ")"]
+            self.store.log_block(
+                msg.user_id, msg.name, msg.username,
+                msg.text, norm, d.score, d.reasons, now, True, msg.is_new_user,
+                message_id=msg.message_id, chat_id=msg.chat_id,
+            )
+            return d
+
+        # 链接/@/按钮密度：超过阈值直接拦，不看用户新老
+        link_n = len(_URL.findall(raw)) + sum(
+            1 for l in msg.links if not _URL.search(l)
+        )
+        mention_n = max(msg.mentions, len(_MENTION.findall(raw)))
+        total_n = link_n + mention_n + msg.buttons
+        if total_n > cfg.density_limit:
+            d.block = True
+            d.score = 100
+            d.strong = True
+            d.reasons = [f"高密度消息(链接{link_n}/@{mention_n}/按钮{msg.buttons})"]
             self.store.log_block(
                 msg.user_id, msg.name, msg.username,
                 msg.text, norm, d.score, d.reasons, now, True, msg.is_new_user,

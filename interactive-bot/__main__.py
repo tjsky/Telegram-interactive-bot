@@ -1768,6 +1768,50 @@ def _is_external_reply(msg) -> bool:
     return False
 
 
+# 正常用户不会发的消息类型：字段 -> 拦截理由，要加类型往这里补一行
+_RISKY_MSG_FIELDS = (
+    ("contact", "联系人消息"),
+    ("story", "故事/动态"),
+    ("giveaway", "抽奖消息"),
+    ("giveaway_winners", "抽奖消息"),
+    ("giveaway_completed", "抽奖消息"),
+    ("invoice", "账单消息"),
+    ("paid_media", "付费媒体"),
+    ("game", "游戏消息"),
+)
+
+
+def _risky_types(msg) -> tuple[str, ...]:
+    out: list[str] = []
+    for attr, label in _RISKY_MSG_FIELDS:
+        if getattr(msg, attr, None) is not None and label not in out:
+            out.append(label)
+    return tuple(out)
+
+
+def _mention_count(msg) -> int:
+    ents = (
+        *tuple(getattr(msg, "entities", None) or ()),
+        *tuple(getattr(msg, "caption_entities", None) or ()),
+    )
+    return sum(
+        1
+        for e in ents
+        if getattr(e, "type", "") in ("mention", "text_mention")
+    )
+
+
+def _button_count(msg) -> int:
+    rm = getattr(msg, "reply_markup", None)
+    rows = getattr(rm, "inline_keyboard", None) or getattr(rm, "keyboard", None)
+    if not rows:
+        return 0
+    try:
+        return sum(len(row) for row in rows)
+    except TypeError:
+        return 0
+
+
 async def _handle_u2a(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1790,8 +1834,10 @@ async def _handle_u2a(
         logger.info(f"shadow-banned {uid} dropped")
         return
 
-    # 引用会话外消息直接拦，放在验证码之前：这种消息本身就是构造出来的，不用给反馈
-    if _is_external_reply(msg):
+    # 引用会话外消息 / 正常人不会发的消息类型直接拦，放在验证码之前：不用给反馈
+    external = _is_external_reply(msg)
+    risky = _risky_types(msg)
+    if external or risky:
         verdict = spam_filter.check(
             MsgInfo(
                 user_id=uid,
@@ -1802,7 +1848,10 @@ async def _handle_u2a(
                 message_id=msg.id,
                 chat_id=update.effective_chat.id,
                 links=_text_links(msg),
-                external_reply=True,
+                external_reply=external,
+                risky_types=risky,
+                mentions=_mention_count(msg),
+                buttons=_button_count(msg),
             )
         )
         logger.info(
@@ -1853,6 +1902,8 @@ async def _handle_u2a(
             message_id=msg.id,
             chat_id=update.effective_chat.id,
             links=_text_links(msg),
+            mentions=_mention_count(msg),
+            buttons=_button_count(msg),
         )
     )
 
@@ -2115,6 +2166,9 @@ async def on_edited_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             is_new_user=False,
             links=_text_links(msg),
             external_reply=_is_external_reply(msg),
+            risky_types=_risky_types(msg),
+            mentions=_mention_count(msg),
+            buttons=_button_count(msg),
         )
     )
     if verdict.block:
