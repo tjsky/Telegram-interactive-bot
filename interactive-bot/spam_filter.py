@@ -38,7 +38,8 @@ _DOMAIN = re.compile(r"(?i)(?:https?://)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)
 # t.me 官方分享参数；其余参数名是客户端不会生成的
 _TME_HOSTS = ("t.me", "telegram.me", "telegram.dog")
 _TME_PARAMS = frozenset({"single", "start", "startgroup", "ref", "text", "embed", "domain"})
-_TME_CODE = re.compile(r"^\d{4,}$")
+# start 参数允许 A-Za-z0-9_-，广告推广码常见 agent_xxx 这类字母数字串，不能只认纯数字
+_TME_CODE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 
 def _tme_shape(url: str) -> tuple[int, bool, str]:
@@ -65,7 +66,7 @@ def _tme_shape(url: str) -> tuple[int, bool, str]:
             return 45, True, "single 参数变形"
 
     if segs and segs[0] != "c" and names == {"start"} and _TME_CODE.match(dict(pairs)["start"]):
-        return 45, True, "bot 深链推广码"
+        return 60, True, "bot 深链推广码"
 
     return 0, False, ""
 
