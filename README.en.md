@@ -75,6 +75,7 @@ Admin, used in the admin group:
 | `/clear` | Send inside a topic: closes the conversation and deletes the topic |
 | `/broadcast` | Reply to a message and send: broadcasts it to all users |
 | `/release_user <ID>` | Lifts the verification cooldown and clears filtering records |
+| `/raw` | Reply to a forwarded message or `/raw <ID>`: exports the raw message JSON received by the bot |
 | `/status` | Full status panel (captcha pass rate, block stats, log/DB sizes, active config) |
 
 As an admin, `/start` in a private chat shows basic status (service up, uptime,

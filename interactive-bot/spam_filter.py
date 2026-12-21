@@ -356,6 +356,17 @@ class SpamStore:
         last_seen  REAL,
         blacklist  INTEGER NOT NULL DEFAULT 0
     );
+
+    CREATE TABLE IF NOT EXISTS raw_message (
+        id         INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id    INTEGER NOT NULL,
+        message_id INTEGER NOT NULL,
+        ts         REAL NOT NULL,
+        payload    TEXT NOT NULL
+    );
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_raw_uid_mid ON raw_message(user_id, message_id);
+    CREATE INDEX IF NOT EXISTS ix_raw_uid_ts ON raw_message(user_id, ts);
+    CREATE INDEX IF NOT EXISTS ix_raw_ts ON raw_message(ts);
     """
 
     def __init__(self, path: str = ""):
@@ -596,8 +607,8 @@ class SpamStore:
             ).fetchall()
 
 
-    def prune(self, normal_days: int = 30, blocked_days: int = 180) -> int:
-        """清理指纹表。不清理的话 spam_fp 会无限增长，最终拖慢 LSH 查询。"""
+    def prune(self, normal_days: int = 30, blocked_days: int = 180, raw_days: int = 30) -> int:
+        """清理指纹、拦截记录与原始消息。不清理的话 spam_fp 会无限增长，最终拖慢 LSH 查询。"""
         now = time.time()
         with self._lock:
             n1 = self._conn.execute(
@@ -612,8 +623,45 @@ class SpamStore:
             n3 = self._conn.execute(
                 "DELETE FROM spam_block WHERE ts<?", (now - blocked_days * 86400,)
             ).rowcount
+            # 已通过验证用户的原始消息只留 raw_days 天，用于复盘漏拦
+            n4 = self._conn.execute(
+                "DELETE FROM raw_message WHERE ts<?", (now - raw_days * 86400,)
+            ).rowcount
             self._conn.commit()
-            return n1 + n2 + n3
+            return n1 + n2 + n3 + n4
+
+    def log_raw(self, user_id: int, message_id: int, ts: float, payload: str) -> None:
+        """记录 Bot 实际收到的消息字段 JSON；同一 (user, message) 重放时覆盖。"""
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO raw_message(user_id,message_id,ts,payload) VALUES(?,?,?,?) "
+                "ON CONFLICT(user_id,message_id) DO UPDATE SET "
+                "ts=excluded.ts, payload=excluded.payload",
+                (user_id, message_id, ts, payload),
+            )
+            self._conn.commit()
+
+    def get_raw(self, user_id: int, message_id: int | None = None) -> sqlite3.Row | None:
+        with self._lock:
+            self._conn.row_factory = sqlite3.Row
+            if message_id:
+                return self._conn.execute(
+                    "SELECT user_id,message_id,ts,payload FROM raw_message "
+                    "WHERE user_id=? AND message_id=?",
+                    (user_id, message_id),
+                ).fetchone()
+            return self._conn.execute(
+                "SELECT user_id,message_id,ts,payload FROM raw_message "
+                "WHERE user_id=? ORDER BY ts DESC, id DESC LIMIT 1",
+                (user_id,),
+            ).fetchone()
+
+    def raw_count(self, since: float = 0.0) -> int:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT COUNT(*) FROM raw_message WHERE ts>=?", (since,)
+            ).fetchone()
+            return row[0]
 
 
 class UserKeywords:

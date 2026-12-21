@@ -1,5 +1,6 @@
 import asyncio
 import io
+import json
 import math
 import os
 import platform
@@ -1069,6 +1070,7 @@ def _build_status_html(group_title: str = "", group_id: int | None = None) -> st
 
     cap = captcha_engine.store.stats(month_start)
     sp = spam_store.stats(day_start, month_start, now)
+    raw_total = spam_store.raw_count()
     cfg = spam_filter.cfg
     c_cfg = captcha_engine.cfg
     kw_n = len(spam_filter.keywords.words())
@@ -1107,6 +1109,7 @@ def _build_status_html(group_title: str = "", group_id: int | None = None) -> st
         "",
         "<b>👥 用户</b>",
         f"用户总数：{users} · 已建会话：{with_topic} · 停止接收：{stopped}",
+        f"原始消息：{raw_total} 条（保留 30 天）",
         f"验证码触发：累计 {cap['issued_total']} 人 · 本月 {cap['issued_month']} 人",
         f"验证未通过：累计 {cap['failed_total']} 人 · 本月 {cap['failed_month']} 人",
         f"已验证通过：累计 {cap['passed_total']} 人 · 本月 {cap['passed_month']} 人 · 当前拉黑 {cap['banned_total']} 人",
@@ -1221,6 +1224,7 @@ _HELP_ADMIN = """<b>管理员命令</b>
 <code>/ban 用户ID</code> — 删掉该用户的话题和后台消息并封禁，用来清理已经混进来的广告号
 <code>/block 关键词</code> — 加一条过滤词，命中即拦。一段时间内广告话术很固定，遇到就加
 <code>/unblock 关键词</code> — 删掉加错的词
+<code>/raw</code> — 回复后台里某条转发消息后发送，或 <code>/raw 用户ID [消息ID]</code>：导出 Bot 收到的原始消息 JSON
 <code>/blocklist</code> — 查看当前全部过滤词
 
 <b>日常操作</b>
@@ -1234,20 +1238,18 @@ _PRIVACY = """<b>我们目前收集并处理以下信息：</b>
 
 • <b>您的公开 Telegram 信息</b> — Telegram 用户 ID、名字、姓氏、用户名。
   （注意：这是您在 Telegram 自行设置并公开的信息，我们不知道您的“真实”信息。）
-• <b>您消息的指纹</b> — 用来识别和标记 SPAM 广告消息。正常消息只存指纹、不存消息，
-  30 天后删除；被判为广告的保留 180 天。
-• <b>被判定为广告的消息原文</b> — 正常消息不存原文，只存被判定为疑似广告的。
-  保留 180 天，用于复核和误封申诉；判定有误的话，管理员放行时会把它们补发过去。
+• <b>您发送的原始消息</b> — 通过人机验证后，您发给 Bot 的消息字段（正文、链接、实体、按钮、引用关系等）
+  会以 JSON 形式保存 30 天，用于识别新的 SPAM 手法和排查漏拦；图片、视频、文件本体不会下载，
+  只保存 Bot 收到的消息字段与 Telegram 的 file_id。
+• <b>您消息的指纹</b> — 用来识别和标记 SPAM 广告消息。正常消息的指纹保留 30 天，
+  被判为广告的保留 180 天。
+• <b>被判定为广告的消息原文</b> — 保留 180 天，用于复核和误封申诉；判定有误的话，管理员放行时会把它们补发过去。
 • <b>人机验证状态</b> — 这个不存就每次都需要做人机验证了。
-• <b>图片、视频、文件的 file_id</b> — 你发的图片、视频、文件不会下载到 Bot 的服务器上，
-  文件本体都在 Telegram 服务器上，Bot 只做转发。
-• 注意：Bot 不存你的消息，但你发给对方的消息，只要对方不删就永远都在。
-  Bot 本身没有撤回消息的机制。
 
 <b>停止对话与删除信息</b>
 
-• <code>/stop</code> 之后 Bot 不再转发你的消息，也不会主动给你发消息（重新发 <code>/start</code> 前都无法对话）。
-• 想删掉已保存的信息（对照表、指纹、拦截记录），直接对我说一声，管理员会清理。"""
+• <code>/stop</code> 之后 Bot 不再转发您的消息，也不会主动给您发消息（重新发 <code>/start</code> 前都无法对话）。
+• 想删掉已保存的信息（对照表、指纹、拦截记录、原始消息），直接对我说一声，管理员会清理。"""
 
 
 def _help_user_text() -> str:
@@ -1534,6 +1536,58 @@ async def blocklist(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await safe_reply(update, f"自定义词 {len(words)} 个：\n{shown}{more}")
 
 
+async def raw_message_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """/raw：回复后台里转发的消息导出原始 JSON；或 /raw <用户ID> [消息ID]。"""
+    if not _is_admin(update.effective_user.id):
+        return
+    msg = update.message
+    uid = umid = 0
+    if msg.reply_to_message is not None:
+        with db_session() as s:
+            m = (
+                s.query(MessageMap)
+                .filter(MessageMap.group_chat_message_id == msg.reply_to_message.message_id)
+                .first()
+            )
+            if m:
+                uid = m.user_id
+                umid = m.user_chat_message_id or 0
+    if not uid and context.args:
+        try:
+            uid = int(context.args[0])
+            if len(context.args) > 1:
+                umid = int(context.args[1])
+        except ValueError:
+            await safe_reply(
+                update, "用法：回复一条转发消息后发 /raw，或 /raw <用户ID> [消息ID]"
+            )
+            return
+    if not uid:
+        await safe_reply(
+            update, "请回复一条已转发的用户消息再发 /raw，或 /raw <用户ID> [消息ID]。"
+        )
+        return
+    row = spam_store.get_raw(uid, umid or None)
+    if row is None:
+        await safe_reply(
+            update,
+            f"没找到 uid={uid}{f' message_id={umid}' if umid else ''} 的原始消息："
+            "可能没通过验证、是相册分条没建映射，或已超过 30 天保留期。",
+        )
+        return
+    payload = row["payload"] or ""
+    filename = f"raw_{row['user_id']}_{row['message_id']}.json"
+    when = datetime.fromtimestamp(row["ts"], TZ).strftime("%Y-%m-%d %H:%M:%S")
+    try:
+        await msg.reply_document(
+            InputFile(io.BytesIO(payload.encode("utf-8")), filename=filename),
+            caption=f"uid={row['user_id']} · message_id={row['message_id']} · {when}",
+        )
+    except Exception as e:
+        logger.warning(f"raw document failed: {e}")
+        await safe_reply(update, f"发送原始消息文件失败：{e}")
+
+
 async def daily_spam_report(context: ContextTypes.DEFAULT_TYPE):
     text = build_daily_report(spam_store)
     for chunk in _split_message(text, 3800):
@@ -1552,7 +1606,7 @@ async def daily_prune(context: ContextTypes.DEFAULT_TYPE):
         _buckets.pop(k, None)
     # 重复检测的每用户缓冲同样按 uid 存
     spam_filter.prune_memory()
-    logger.info(f"pruned {n} spam fingerprints")
+    logger.info(f"pruned {n} spam rows")
 
 
 def _split_message(text: str, limit: int) -> list[str]:
@@ -1738,6 +1792,35 @@ async def forwarding_message_u2a(update: Update, context: ContextTypes.DEFAULT_T
             _inflight.pop(uid, None)
 
 
+_RAW_PAYLOAD_LIMIT = 128 * 1024
+
+
+def _raw_payload(msg) -> str:
+    """把 Bot 实际收到的消息字段序列化成 JSON，用于复盘漏拦；不下载媒体文件。"""
+    try:
+        data = msg.to_dict()
+    except Exception:
+        data = {"_fallback": True}
+        for k in (
+            "message_id", "date", "text", "caption", "media_group_id",
+            "contact", "external_reply", "reply_to_story", "reply_to_message",
+            "reply_markup", "entities", "caption_entities",
+        ):
+            v = getattr(msg, k, None)
+            if v is not None:
+                data[k] = v if isinstance(v, (str, int, float, bool)) else repr(v)
+    try:
+        s = json.dumps(data, ensure_ascii=False, separators=(",", ":"), default=str)
+    except Exception as e:
+        s = json.dumps(
+            {"error": f"serialize failed: {e}", "text": getattr(msg, "text", None)},
+            ensure_ascii=False,
+        )
+    if len(s) > _RAW_PAYLOAD_LIMIT:
+        s = s[:_RAW_PAYLOAD_LIMIT] + "…(truncated)"
+    return s
+
+
 def _text_links(msg) -> tuple[str, ...]:
     """text_link 的目标 URL 不在 text 里，不取出来等于看不见这个链接。"""
     out: list[str] = []
@@ -1833,6 +1916,13 @@ async def _handle_u2a(
     if context.user_data.get("shadow_banned"):
         logger.info(f"shadow-banned {uid} dropped")
         return
+
+    # 通过验证的用户：保存 Bot 实际收到的原始消息，留着复盘漏拦（30 天自动清理）
+    if disable_captcha or captcha_engine.is_human(uid):
+        try:
+            spam_store.log_raw(uid, msg.id, time.time(), _raw_payload(msg))
+        except Exception as e:
+            logger.warning(f"raw log failed uid={uid}: {e}")
 
     # 引用会话外消息 / 正常人不会发的消息类型直接拦，放在验证码之前：不用给反馈
     external = _is_external_reply(msg)
@@ -2278,6 +2368,7 @@ _ADMIN_GROUP_COMMANDS = _USER_COMMANDS + [
     BotCommand("block", "加过滤词：/block 关键词"),
     BotCommand("unblock", "删过滤词：/unblock 关键词"),
     BotCommand("blocklist", "查看当前过滤词"),
+    BotCommand("raw", "导出原始消息：回复消息或 /raw 用户ID"),
 ]
 
 # 管理员私聊时输入框里也多一个 /status，普通用户看不到
@@ -2406,6 +2497,7 @@ if __name__ == "__main__":
         ("block", block_word),
         ("unblock", unblock_word),
         ("blocklist", blocklist),
+        ("raw", raw_message_cmd),
     ):
         application.add_handler(CommandHandler(cmd, fn, filters.Chat([admin_group_id])))
 
