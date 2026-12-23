@@ -363,8 +363,61 @@ def _take_buffered(uid: int) -> list:
     return [m for ts, m in _pending.pop(uid, []) if now - ts < _PENDING_TTL]
 
 
+# 跨消息窗口：只收带文字的消息（text 或 caption），合并识别拆开发送的广告
+_TEXT_WINDOW_TTL = 180.0
+_TEXT_WINDOW_MAX = 10
+_TEXT_WINDOW_USERS = 5000
+_text_windows: dict[int, list[dict]] = {}
+
+
+def _text_window_add(uid: int, msg, text: str, links: tuple[str, ...]) -> list[dict]:
+    now = time.time()
+    items = [
+        it
+        for it in _text_windows.get(uid, [])
+        if now - it["ts"] <= _TEXT_WINDOW_TTL
+    ]
+    items.append({"ts": now, "message_id": msg.id, "text": text, "links": links})
+    _text_windows[uid] = items[-_TEXT_WINDOW_MAX:]
+    if len(_text_windows) > _TEXT_WINDOW_USERS:
+        stale = sorted(_text_windows, key=lambda k: _text_windows[k][-1]["ts"])
+        for k in stale[: len(_text_windows) - _TEXT_WINDOW_USERS]:
+            _text_windows.pop(k, None)
+    return _text_windows[uid]
+
+
+async def _retract_window(
+    context: ContextTypes.DEFAULT_TYPE, uid: int, entries: list[dict]
+) -> int:
+    """删掉窗口里已转发到后台群的消息，避免拆开发的前几条留在后台。"""
+    mids = [int(e["message_id"]) for e in entries if e.get("message_id")]
+    if not mids:
+        return 0
+    with db_session() as s:
+        rows = (
+            s.query(MessageMap)
+            .filter(MessageMap.user_id == uid, MessageMap.user_chat_message_id.in_(mids))
+            .all()
+        )
+        gids = [int(r.group_chat_message_id) for r in rows]
+        if rows:
+            s.query(MessageMap).filter(
+                MessageMap.id.in_([r.id for r in rows])
+            ).delete(synchronize_session=False)
+    removed = 0
+    for i in range(0, len(gids), 100):
+        chunk = gids[i : i + 100]
+        try:
+            await context.bot.delete_messages(admin_group_id, chunk)
+            removed += len(chunk)
+        except Exception as e:
+            logger.warning(f"retract window failed uid={uid}: {e}")
+    return removed
+
+
 async def _drop_conversation(context: ContextTypes.DEFAULT_TYPE, uid: int) -> None:
     """删掉这个用户的话题和后台记录。"""
+    _text_windows.pop(uid, None)
     with db_session() as s:
         u = s.query(User).filter(User.user_id == uid).first()
         thread_id = (u.message_thread_id or 0) if u else 0
@@ -983,6 +1036,26 @@ def _set_stopped(uid: int, value: bool) -> bool:
         return True
 
 
+def _is_admin_replied(uid: int) -> bool:
+    with db_session() as s:
+        p = s.query(UserPref).filter(UserPref.user_id == uid).first()
+        return bool(p and p.admin_replied)
+
+
+def _mark_admin_replied(uid: int) -> bool:
+    """管理员在话题里回复过这个用户：清掉窗口并永久关闭跨消息检测。"""
+    _text_windows.pop(uid, None)
+    with db_session() as s:
+        p = s.query(UserPref).filter(UserPref.user_id == uid).first()
+        if p is None:
+            s.add(UserPref(user_id=uid, stopped=False, admin_replied=True))
+            return True
+        if p.admin_replied:
+            return False
+        p.admin_replied = True
+        return True
+
+
 _STARTED_AT = time.time()
 
 
@@ -1285,6 +1358,7 @@ async def stop_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     uid = update.effective_user.id
     _take_buffered(uid)
+    _text_windows.pop(uid, None)
     _set_stopped(uid, True)
     logger.info(f"user stopped uid={uid}")
     await safe_reply(
@@ -1316,6 +1390,8 @@ async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     except Exception as e:
         logger.warning(f"delete topic failed: {e}")
 
+    if target_user_id:
+        _text_windows.pop(target_user_id, None)
     if not is_delete_user_messages or not target_user_id:
         return
 
@@ -1441,6 +1517,7 @@ async def release_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # 冷却期计数和静默标记都在内存里，不一起清掉的话放行等于没放
     captcha_engine.store.clear_blocked(uid)
     _silenced.pop(uid, None)
+    _text_windows.pop(uid, None)
     # _pending 故意保留：验证前被扣住的那几条还在，他重新过验证时会被补发
     with db_session() as s:
         if u := s.query(User).filter(User.user_id == uid).first():
@@ -2020,22 +2097,51 @@ async def _handle_u2a(
 
     is_new = not user_exists(uid)
     text = msg.text or msg.caption or ""
-    verdict = spam_filter.check(
-        MsgInfo(
-            user_id=uid,
-            text=text,
-            name=user.full_name,
-            username=user.username or "",
-            is_new_user=is_new,
-            has_media=msg.effective_attachment is not None,
-            message_id=msg.id,
-            chat_id=update.effective_chat.id,
-            links=_text_links(msg),
-            mentions=_mention_count(msg),
-            buttons=_button_count(msg),
-            custom_emojis=_custom_emoji_count(msg),
-        )
+    links = _text_links(msg)
+    info = MsgInfo(
+        user_id=uid,
+        text=text,
+        name=user.full_name,
+        username=user.username or "",
+        is_new_user=is_new,
+        has_media=msg.effective_attachment is not None,
+        message_id=msg.id,
+        chat_id=update.effective_chat.id,
+        links=links,
+        mentions=_mention_count(msg),
+        buttons=_button_count(msg),
+        custom_emojis=_custom_emoji_count(msg),
     )
+
+    # 近 3 分钟带文字的消息合并判：同账号 @+t.me 配对、合并关键词
+    if text.strip() and not _is_admin_replied(uid):
+        entries = _text_window_add(uid, msg, text, links)
+        merged = "\n".join(e["text"] for e in entries)
+        wd = spam_filter.check_window(
+            info, merged, tuple(l for e in entries for l in e["links"])
+        )
+        if wd.block:
+            logger.info(f"blocked window uid={uid} score={wd.score} {wd.reasons}")
+            spam_store.log_block(
+                uid,
+                user.full_name,
+                user.username or "",
+                merged,
+                normalize(merged),
+                wd.score,
+                wd.reasons,
+                time.time(),
+                True,
+                is_new,
+                message_id=msg.id,
+                chat_id=update.effective_chat.id,
+            )
+            _text_windows.pop(uid, None)
+            removed = await _retract_window(context, uid, entries)
+            logger.info(f"window block uid={uid} 已撤回 {removed} 条已转发消息")
+            return
+
+    verdict = spam_filter.check(info)
 
     if verdict.block:
         # 静默失败：不回复、不转发、不建话题
@@ -2203,6 +2309,10 @@ async def forwarding_message_a2u(update: Update, context: ContextTypes.DEFAULT_T
             message_thread_id=thread_id,
         )
         return
+
+    # 管理员主动回复过 = 人工确认没问题，之后不再做跨消息窗口检测
+    if _mark_admin_replied(user_id):
+        logger.info(f"admin replied uid={user_id}：关闭跨消息检测")
 
     params = {}
     if msg.reply_to_message:

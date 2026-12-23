@@ -58,6 +58,7 @@ def ensure_indexes():
 _COLUMNS = (
     ("media_group_message", "file_id", "VARCHAR(512)"),
     ("media_group_message", "media_type", "VARCHAR(16)"),
+    ("user_pref", "admin_replied", "BOOLEAN NOT NULL DEFAULT 0"),
 )
 
 

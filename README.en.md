@@ -18,7 +18,9 @@ to stop the constant ads and userbot spam.
   name is entirely Cyrillic or Arabic script are blocked outright; replies to messages outside the
   private chat (forged quote smuggling), unusual message types (contact cards, stories, checklists,
   giveaways, etc.), messages with more than 2 links/@mentions/buttons combined, and messages with
-  more than 10 Premium custom emojis are blocked on arrival
+  more than 10 Premium custom emojis are blocked on arrival; a per-user 3-minute / 10-text-message
+  window catches split-up ads (same-handle @+t.me pairing, merged keywords), retracts forwarded
+  messages on a hit, and is disabled for users an admin has replied to
 - Rate limiting: token bucket plus quota; an album counts as one message
 - Commands: `/help` `/privacy` `/stop` `/start`
 

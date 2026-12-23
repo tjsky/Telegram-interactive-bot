@@ -46,9 +46,10 @@ class User(Base):
 
 
 class UserPref(Base):
-    """用户偏好（目前只有 /stop）。不能塞进 user 表：那会把新号洗成老号，放宽垃圾过滤阈值。"""
+    """用户偏好（/stop 与管理员已回复标记）。不能塞进 user 表：那会把新号洗成老号，放宽垃圾过滤阈值。"""
 
     __tablename__ = "user_pref"
     user_id = Column(Integer, primary_key=True)
     stopped = Column(Boolean, nullable=False, default=False)
+    admin_replied = Column(Boolean, nullable=False, default=False)
     updated_at = Column(DateTime(timezone=True), onupdate=func.now())

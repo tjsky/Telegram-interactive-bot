@@ -248,7 +248,7 @@ class FilterConfig:
         # 广告话术：出现在正常咨询里的概率极低
         "日赚", "月入", "躺赚", "稳赚", "刷单", "返利", "博彩", "菠菜",
         "棋牌", "裸聊", "约炮", "外围", "办证", "代开", "下款", "涨粉",
-        "引流", "解封", "招商加盟", "高额返点", "包养", "bao养",
+        "引流", "解封", "招商加盟", "高额返点", "包养", "bao养", "搜索机器人",
         # 卖自动化工具（过验证 / 群发 / 养号）
         "群发器", "群控", "云控", "养号", "接码", "打码平台",
         "批量加群", "自动加群", "群发软件", "过验证版",
@@ -262,6 +262,8 @@ class FilterConfig:
         "兼职", "代理", "推广", "广告", "降价", "贷款", "发票", "彩票", "同城",
         # 引流话术：用户自己也会说"过验证失败"，只能算弱信号
         "群发", "加群", "过验证", "频道主", "联系飞机",
+        # 资源搜索类投放：单条拆开发时靠窗口合并命中
+        "老板资源", "外出机器人",
     )
     strong_keyword_score: int = 55      # 单个强词就够阈值
     weak_keyword_score: int = 15        # 单个弱词只是加分
@@ -1013,6 +1015,80 @@ class SpamFilter:
             self.store.blacklist(fp, note="cross-user duplicate")
 
         self._persist(msg, norm, fp, d, now)
+        return d
+
+    def check_window(
+        self,
+        msg: MsgInfo,
+        window_text: str,
+        window_links: tuple[str, ...] = (),
+    ) -> Decision:
+        """近期带文字消息合并判定：同账号 @+t.me 配对，合并文本跑关键词。"""
+        cfg = self.cfg
+        raw = window_text or ""
+        d = Decision(block=False, first_line=preview_line(raw))
+
+        mentioned = {m.group(0)[1:].lower() for m in _MENTION.finditer(raw)}
+        linked: set[str] = set()
+        for u in (*window_links, *_URL.findall(raw)):
+            try:
+                sp = urlsplit(u if "://" in u else "https://" + u)
+            except ValueError:
+                continue
+            if (sp.hostname or "").lower() not in _TME_HOSTS:
+                continue
+            segs = [x for x in sp.path.split("/") if x]
+            if segs and segs[0].lower() not in (
+                "c", "s", "share", "addstickers", "proxy", "socks", "joinchat",
+            ):
+                linked.add(segs[0].lower())
+        common = sorted(mentioned & linked)
+        if common:
+            d.block = True
+            d.score = 100
+            d.strong = True
+            d.reasons = [f"同账号引流(@{common[0]})"]
+            return d
+
+        norm = normalize(raw)
+        norm_name = normalize(msg.name or "")
+        if not norm:
+            return d
+        score = 0
+        strong = False
+        reasons: list[str] = []
+        sh = [k for k in cfg.strong_keywords if k in norm or k in norm_name]
+        wh = [k for k in cfg.weak_keywords if k in norm]
+        if sh:
+            score += cfg.strong_keyword_score
+            strong = True
+            reasons.append(
+                "跨消息强关键词("
+                + ",".join(k if k in norm else k + "@昵称" for k in sh[:4])
+                + ")"
+            )
+        if len(wh) >= 2:
+            score += cfg.weak_keyword_score_multi
+            strong = True
+            reasons.append("跨消息弱关键词×%d(%s)" % (len(wh), ",".join(wh[:4])))
+        elif wh:
+            score += cfg.weak_keyword_score
+            reasons.append("跨消息弱关键词(%s)" % wh[0])
+        uk = [w for w in self.keywords.words() if w in norm or w in norm_name]
+        if uk:
+            score += cfg.user_keyword_score
+            strong = True
+            reasons.append(
+                "跨消息自定义词("
+                + ",".join(w if w in norm else w + "@昵称" for w in uk[:3])
+                + ")"
+            )
+        threshold = cfg.block_score_new if msg.is_new_user else cfg.block_score
+        d.score = score
+        d.strong = strong
+        d.reasons = reasons
+        d.block = strong and score >= threshold
+        d.review = (not d.block) and (strong and score >= 20)
         return d
 
     def _persist(self, msg: MsgInfo, norm: str, fp: int, d: Decision, now: float) -> None:
