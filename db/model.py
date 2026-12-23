@@ -11,8 +11,7 @@ class MediaGroupMesssage(Base):
     media_group_id = Column(Integer)
     is_header = Column(Boolean)
     caption_html = Column(String(1024 * 64))
-    # 重发相册要用 sendMediaGroup 重建，必须带着每个元素的 file_id 和类型。
-    # 只存 message_id 的话只能 copyMessages，而它是"逐条复制"，相册会散成 N 条。
+    # 重发相册需要每个元素的 file_id 与类型
     file_id = Column(String(512))
     media_type = Column(String(16))
 
@@ -46,7 +45,7 @@ class User(Base):
 
 
 class UserPref(Base):
-    """用户偏好（/stop 与管理员已回复标记）。不能塞进 user 表：那会把新号洗成老号，放宽垃圾过滤阈值。"""
+    """用户偏好（/stop 与管理员已回复标记），独立于 user 表。"""
 
     __tablename__ = "user_pref"
     user_id = Column(Integer, primary_key=True)

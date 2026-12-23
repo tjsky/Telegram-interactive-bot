@@ -16,7 +16,6 @@ from typing import Iterable, Sequence
 try:
     from PIL import Image, ImageDraw, ImageFilter, ImageFont
 except ImportError:  # pragma: no cover - 部署环境问题，不该进单测
-    # Pillow 缺失时直接给修复指引，不打裸 traceback
     import sys
 
     raise SystemExit(
@@ -34,14 +33,13 @@ except ImportError:  # pragma: no cover - 部署环境问题，不该进单测
 
 @dataclass
 class CaptchaConfig:
-    # 易混字符（0/O/1/I/L）已剔除；答案与干扰项必须同源
+    # 已剔除易混字符 0/O/1/I/L
     charset: str = "23456789ACDEFHJKMNPQRUVWXY"
-    # 长度 6：答案空间十亿级，蜜罐撞车的概率才够低
     length: int = 6
 
     width: int = 340
     height: int = 100
-    # 留空则用 Pillow 内置字体；建议放 3 种以上风格差异大的
+    # 留空则用 Pillow 内置字体
     font_paths: Sequence[str] = ()
 
     char_rotate: float = 26.0       # 单字旋转角度范围 ±deg
@@ -123,8 +121,7 @@ class ChallengeStore:
         self._lock = threading.RLock()
         self._challenges: dict[int, Challenge] = {}
         self._conn: sqlite3.Connection | None = None
-        # 冷却期内还在发消息的次数。只放内存：判断的是当下这一轮验证，
-        # 进程重启后从零开始即可
+        # 冷却期内继续发消息的次数（仅内存）
         self._blocked: dict[int, list[float]] = {}
 
         if persist_path:
@@ -137,7 +134,7 @@ class ChallengeStore:
         self._mem_issued: list[tuple[str, int, float]] = []
 
     def _migrate(self) -> None:
-        """老库补列；顺手把已通过的老用户回填成已发过验证码，统计才不全是 0。"""
+        """老库补列并回填已通过用户的 issued_at。"""
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(captcha_state)")}
         for name in ("issued_at", "last_issued", "banned_at"):
             if name not in cols:
@@ -160,10 +157,7 @@ class ChallengeStore:
             return self._challenges.pop(user_id, None)
 
     def bump_blocked(self, user_id: int, now: float | None = None, window: float = 300.0) -> int:
-        """冷却期内又发了一条消息，返回窗口内的累计次数。
-
-        人看到"请等待 N 秒"就停了；脚本不看提示，会一直发。
-        """
+        """冷却期内又发了一条消息，返回窗口内的累计次数。"""
         now = now or time.time()
         with self._lock:
             ts = [t for t in self._blocked.get(user_id, []) if now - t <= window]
@@ -193,7 +187,7 @@ class ChallengeStore:
             stale = [u for u, ts in self._blocked.items() if not ts or now - ts[-1] > 3600]
             for u in stale:
                 self._blocked.pop(u, None)
-            # 已发答案留 24 小时，只服务于蜜罐判断
+            # 已发答案保留 24 小时（蜜罐检测）
             if self._conn:
                 self._conn.execute("DELETE FROM captcha_issued WHERE ts<?", (now - 86400,))
                 self._conn.commit()
@@ -312,7 +306,7 @@ class ChallengeStore:
         with self._lock:
             self._challenges.pop(user_id, None)
             if self._conn:
-                # 不删行：issued_at 留着，累计/本月统计才不会因为放行而倒退
+                # 不删行，保留 issued_at 统计
                 self._conn.execute(
                     "UPDATE captcha_state SET fails=0, banned=0, last_fail=0, "
                     "passed_at=0, banned_at=0 WHERE user_id=?",
@@ -442,7 +436,7 @@ class CaptchaRenderer:
         cfg = self.cfg
         w, h = cfg.width, cfg.height
 
-        # 浅色渐变 + 细噪点，别让 OCR 二值化太干净
+        # 浅色渐变背景
         bg = Image.new("RGB", (w, h), (250, 250, 250))
         d = ImageDraw.Draw(bg)
         for y in range(h):
@@ -460,7 +454,7 @@ class CaptchaRenderer:
             col = random.randint(150, 205)
             d.line(pts, fill=(col, col, col), width=random.choice([1, 1, 2]), joint="curve")
 
-        # 逐字画到独立图层，便于单独旋转
+        # 逐字绘制以便单独旋转
         n = len(text)
         size = int(min(h * 0.68, (w * 0.82) / max(n, 1) / 0.62))
         size = max(size, 18)
@@ -482,7 +476,7 @@ class CaptchaRenderer:
         if not char_imgs:
             return self._encode(bg)
 
-        # 先扣最小字距再分配宽度，否则宽字体下相邻字符会贴成一团
+        # 先预留最小字距再分配宽度
         avail = w * 0.90
         n_gap = max(len(char_imgs) - 1, 1)
         gap_min = 6
@@ -513,16 +507,16 @@ class CaptchaRenderer:
             y = int((h - glyph.height) / 2 + random.uniform(-h * 0.09, h * 0.09))
             x = min(max(0, x), w - gw)
             layer.alpha_composite(glyph, (x, max(0, y)))
-            # 只允许 1px 前移，保留字距
+            # 保留字距
             x += gw + gap + random.randint(-1, 1)
 
         bg = Image.alpha_composite(bg.convert("RGBA"), layer).convert("RGB")
 
-        # 整行正弦位移，破坏 OCR 的水平投影切分
+        # 整行正弦位移
         if cfg.wave_amplitude > 0:
             bg = self._wave(bg, cfg.wave_amplitude)
 
-        # 只撒深色噪点，浅色会被当成背景
+        # 深色噪点
         if cfg.noise_ratio > 0:
             d = ImageDraw.Draw(bg)
             for _ in range(int(w * h * cfg.noise_ratio)):
@@ -537,7 +531,6 @@ class CaptchaRenderer:
 
     @staticmethod
     def _char_color() -> tuple[int, int, int]:
-        # 深色但随机色相，避免二值化后字形过于完整
         return (
             random.randint(10, 90),
             random.randint(10, 90),
@@ -594,7 +587,6 @@ class CaptchaEngine:
             seen.add(cand)
             distractors.append(cand)
 
-        # 字符集过小时兜底，保证 8 个选项
         while len(distractors) < 7:
             cand = "".join(secrets.choice(cs) for _ in range(n))
             if cand not in seen:
@@ -730,7 +722,7 @@ def _hamming(a: str, b: str) -> int:
     return sum(1 for x, y in zip(a, b) if x != y)
 
 
-# 通过后的配额，第二道防线
+# 通过后的配额
 
 
 class QuotaGuard:

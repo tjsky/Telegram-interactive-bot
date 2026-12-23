@@ -4,14 +4,14 @@ from sqlalchemy import create_engine, event, text
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import sessionmaker
 
-# 路径锚在项目根，不依赖启动时的工作目录
+# 路径锚在项目根
 _BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 _DB_PATH = os.path.join(_BASE_DIR, "assets", "db.sqlite3").replace("\\", "/")
 os.makedirs(os.path.dirname(_DB_PATH), exist_ok=True)
 
 SQLALCHEMY_DATABASE_URL = f"sqlite:///{_DB_PATH}"
 
-# SQLite 连接池开大没意义，timeout 让写操作排队
+# timeout 让写操作排队
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,
     pool_size=5,
@@ -37,7 +37,7 @@ SessionMaker = sessionmaker(bind=engine, expire_on_commit=False)
 Base = declarative_base()
 
 
-# 索引走裸 SQL：create_all 见到表已存在就整张跳过
+# 索引走裸 SQL
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS ix_mmap_user ON message_map(user_id)",
     "CREATE INDEX IF NOT EXISTS ix_mmap_group_msg ON message_map(group_chat_message_id)",
@@ -67,6 +67,6 @@ def ensure_schema():
         for table, column, ddl in _COLUMNS:
             rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
             if not rows:
-                continue  # 表还没建，create_all 会带上新列
+                continue  # 表还没建
             if column not in {r[1] for r in rows}:
                 conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {ddl}"))

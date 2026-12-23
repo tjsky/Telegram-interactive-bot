@@ -16,7 +16,7 @@ from datetime import datetime, timedelta
 from urllib.parse import parse_qsl, urlsplit
 
 
-# 零宽 / 双向控制 / 软连字符：最常见的绕过手段
+# 零宽 / 双向控制 / 软连字符
 _INVISIBLE = re.compile(
     "[\u200b-\u200f\u202a-\u202e\u2060-\u2064\u00ad\u180e\ufeff\u061c]"
 )
@@ -34,13 +34,12 @@ _URL = re.compile(
 )
 
 _DOMAIN = re.compile(r"(?i)(?:https?://)?(?:www\.)?([a-z0-9-]+(?:\.[a-z0-9-]+)+)")
-# @username（排除邮箱和 @@）；text_mention 实体另行计数
+# @username（排除邮箱和 @@）
 _MENTION = re.compile(r"(?<![\w@])@[A-Za-z0-9_]{3,}")
 
 # t.me 官方分享参数；其余参数名是客户端不会生成的
 _TME_HOSTS = ("t.me", "telegram.me", "telegram.dog")
 _TME_PARAMS = frozenset({"single", "start", "startgroup", "ref", "text", "embed", "domain"})
-# start 参数允许 A-Za-z0-9_-，广告推广码常见 agent_xxx 这类字母数字串，不能只认纯数字
 _TME_CODE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 
 
@@ -62,7 +61,7 @@ def _tme_shape(url: str) -> tuple[int, bool, str]:
     if bogus:
         return 55, True, "伪造参数(" + ",".join(sorted(bogus)[:3]) + ")"
 
-    # single 是开关，带值或与别的参数同现都不是客户端生成的
+    # single 是开关，不能带值或与其他参数同现
     for k, v in pairs:
         if k == "single" and (v or len(pairs) > 1):
             return 45, True, "single 参数变形"
@@ -89,7 +88,7 @@ _EMOJI = re.compile(
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]+")
 _CJK_GAP = re.compile(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff])")
 
-# 常见"插入分隔符"绕过：微*信 / 微-信 / 微·信
+# 插入分隔符（微*信 / 微-信 / 微·信）
 _SEP_BETWEEN = re.compile(r"(?<=[\u4e00-\u9fff])[^\w\u4e00-\u9fff]+(?=[\u4e00-\u9fff])")
 
 _MD = re.compile(r"[*_~`>#|\[\]()]")
@@ -107,7 +106,7 @@ def normalize(text: str) -> str:
     t = _INVISIBLE.sub("", t)
     t = _EMOJI.sub("", t)
 
-    # 链接 -> 统一占位符（保留域名，域名本身是强信号）
+    # 链接替换为域名占位符
     def _sub_url(m: re.Match) -> str:
         dm = _DOMAIN.search(m.group(0))
         return f" \x01{dm.group(1).lower() if dm else 'url'}\x01 "
@@ -133,7 +132,7 @@ def preview_line(text: str, limit: int = 60) -> str:
             return "[link]"
         host = dm.group(1).lower()
         i = u.lower().find(host)
-        # 保留路径和参数：复核时一眼能看出是什么链接
+        # 保留路径和参数
         return f"[{host}{u[i + len(host):][:40]}]"
 
     t = _URL.sub(_short, text)
@@ -147,7 +146,7 @@ def preview_line(text: str, limit: int = 60) -> str:
     return "（无文本）"
 
 
-# 名字里的字母全落在西里尔 / 阿拉伯文字区块内（含补充区块）
+# 西里尔 / 阿拉伯字母区块
 _CYR_RANGES = ((0x0400, 0x052F), (0x2DE0, 0x2DFF), (0xA640, 0xA69F))
 _ARA_RANGES = (
     (0x0600, 0x06FF), (0x0750, 0x077F), (0x08A0, 0x08FF),
@@ -243,45 +242,36 @@ class FilterConfig:
 
     review_after_blocks: int = 3    # 同一用户当天被拦 N 条 -> 进审核队列
 
-    # 关键词只是辅助分：单个弱词不能独立触发拦截
     strong_keywords: tuple[str, ...] = (
-        # 广告话术：出现在正常咨询里的概率极低
         "日赚", "月入", "躺赚", "稳赚", "刷单", "返利", "博彩", "菠菜",
         "棋牌", "裸聊", "约炮", "外围", "办证", "代开", "下款", "涨粉",
         "引流", "解封", "招商加盟", "高额返点", "包养", "bao养", "搜索机器人",
-        # 卖自动化工具（过验证 / 群发 / 养号）
         "群发器", "群控", "云控", "养号", "接码", "打码平台",
         "批量加群", "自动加群", "群发软件", "过验证版",
-        # 英文灰产
         "crypto", "usdt", "airdrop", "earn daily", "investment plan",
     )
     weak_keywords: tuple[str, ...] = (
-        # 联系方式：正常用户也会提到
         "微信", "weixin", "wx号", "vx", "qq号", "扣扣", "加我", "私聊我", "私我",
-        # 边缘词
         "兼职", "代理", "推广", "广告", "降价", "贷款", "发票", "彩票", "同城",
-        # 引流话术：用户自己也会说"过验证失败"，只能算弱信号
         "群发", "加群", "过验证", "频道主", "联系飞机",
-        # 资源搜索类投放：单条拆开发时靠窗口合并命中
         "老板资源", "外出机器人",
     )
     strong_keyword_score: int = 55      # 单个强词就够阈值
     weak_keyword_score: int = 15        # 单个弱词只是加分
     weak_keyword_score_multi: int = 40  # 两个以上弱词
 
-    # 管理员自己维护的词表，命中即拦（用户明确要按当前广告类型加词）
+    # 管理员维护的词表，命中即拦
     user_keyword_file: str = ""         # 留空则用 assets/keywords.txt
     user_keyword_score: int = 60
     user_keyword_min_len: int = 2
 
-    # 短时间反复发同一句。只对 ASCII 串生效：中文重复多半是人在催问，
-    # 而脚本刷的是固定口令/验证码这种字母数字串
+    # 短时间重复同一 ASCII 串
     repeat_window: float = 120.0
     repeat_hit: int = 3                 # 窗口内第 N 次起拦
     repeat_min_len: int = 5
     repeat_max_len: int = 12
 
-    # 白名单域名不参与多账号统计，否则 t.me 这类会被误封
+    # 白名单域名不参与多账号统计
     domain_whitelist: tuple[str, ...] = (
         "t.me", "telegram.me", "telegram.org", "telesco.pe",
         "github.com", "youtube.com", "youtu.be", "bilibili.com",
@@ -292,14 +282,14 @@ class FilterConfig:
 
     score_multi_links: int = 25     # >=2 个不同链接
     score_bare_link: int = 20       # 整条消息只有链接
-    # 链接形态只在用户前 N 条消息上判：投放号开局就发，正常人聊起来才可能贴链接
+    # 仅前 N 条消息判定链接形态
     early_window: int = 2
     score_long_text: int = 15       # >500 字
     score_no_username: int = 8      # 无 username（弱信号，中国用户很常见）
 
-    # 链接 + @ + 按钮 合计超过这个数直接拦：正常私聊不会一次发一堆
+    # 链接 + @ + 按钮合计上限
     density_limit: int = 2
-    # 单条消息的会员专属自定义 Emoji 数量上限，超过直接拦
+    # 会员自定义 Emoji 数量上限
     custom_emoji_limit: int = 10
 
 
@@ -374,7 +364,7 @@ class SpamStore:
     """
 
     def __init__(self, path: str = ""):
-        # 默认路径锚在项目根，避免工作目录不是项目根时新建一套空库
+        # 默认路径锚在项目根
         if not path:
             root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             path = os.path.join(root, "assets", "spam.db")
@@ -390,7 +380,7 @@ class SpamStore:
         self._conn.commit()
 
     def _migrate(self) -> None:
-        """老库补列：create_all 那套在这里不适用。"""
+        """老库补列。"""
         cols = {r[1] for r in self._conn.execute("PRAGMA table_info(spam_block)")}
         for name in ("message_id", "chat_id"):
             if name not in cols:
@@ -612,7 +602,7 @@ class SpamStore:
 
 
     def prune(self, normal_days: int = 30, blocked_days: int = 180, raw_days: int = 30) -> int:
-        """清理指纹、拦截记录与原始消息。不清理的话 spam_fp 会无限增长，最终拖慢 LSH 查询。"""
+        """清理指纹、拦截记录与原始消息。"""
         now = time.time()
         with self._lock:
             n1 = self._conn.execute(
@@ -623,11 +613,9 @@ class SpamStore:
                 "DELETE FROM spam_fp WHERE blocked=1 AND ts<?",
                 (now - blocked_days * 86400,),
             ).rowcount
-            # 拦截记录里存着消息原文，留着是为了复核和误封补发，到期必须清
             n3 = self._conn.execute(
                 "DELETE FROM spam_block WHERE ts<?", (now - blocked_days * 86400,)
             ).rowcount
-            # 已通过验证用户的原始消息只留 raw_days 天，用于复盘漏拦
             n4 = self._conn.execute(
                 "DELETE FROM raw_message WHERE ts<?", (now - raw_days * 86400,)
             ).rowcount
@@ -680,7 +668,7 @@ class UserKeywords:
         self.reload(force=True)
 
     def _seed_if_missing(self) -> None:
-        """首次运行从示例复制；已存在就不动，升级不会覆盖线上词表。"""
+        """首次运行从示例复制。"""
         if os.path.exists(self.path):
             return
         example = os.path.join(
@@ -732,7 +720,7 @@ class UserKeywords:
             return "不能包含换行"
         if w in self.words():
             return "已经在列表里了"
-        # 文件可能在运行中被删掉：先补回模板，再追加，避免丢掉注释头
+        # 文件被删时先补回模板
         self._seed_if_missing()
         with open(self.path, "a", encoding="utf-8") as f:
             f.write(w + "\n")
@@ -756,16 +744,16 @@ class MsgInfo:
     text: str
     name: str = ""
     username: str = ""
-    is_new_user: bool = True      # 从没在 User 表里出现过
+    is_new_user: bool = True
     has_media: bool = False
-    message_id: int = 0           # 放行时按它把原文补发回去
+    message_id: int = 0
     chat_id: int = 0
-    links: tuple[str, ...] = ()   # 隐藏链接（text_link 实体），不在 text 里
-    external_reply: bool = False  # 回复了会话外的消息（正常私聊不可能出现）
-    risky_types: tuple[str, ...] = ()  # 正常用户不会发的消息类型
-    mentions: int = 0             # @ 数量（含 text_mention 实体）
-    buttons: int = 0              # 按钮数量
-    custom_emojis: int = 0        # 会员专属自定义 Emoji 实体数量（含 checklist 内）
+    links: tuple[str, ...] = ()   # text_link 隐藏链接
+    external_reply: bool = False  # 回复了会话外消息
+    risky_types: tuple[str, ...] = ()  # 异常消息类型
+    mentions: int = 0
+    buttons: int = 0
+    custom_emojis: int = 0
 
 
 @dataclass
@@ -774,9 +762,9 @@ class Decision:
     score: int = 0
     reasons: list[str] = field(default_factory=list)
     first_line: str = ""
-    review: bool = False          # 放行但需要人工看
-    strong: bool = False          # 是否存在强信号（弱关键词不算）
-    silent: bool = False          # 判为自动化：撤回已转发的、并整段静默
+    review: bool = False          # 放行但建议复核
+    strong: bool = False          # 是否存在强信号
+    silent: bool = False          # 静默处理
     domains: list[str] = field(default_factory=list)
 
 
@@ -788,7 +776,7 @@ class SpamFilter:
             os.path.dirname(self.store.path), "keywords.txt"
         )
         self.keywords = UserKeywords(kw_path)
-        # 每用户最近几条消息，用来识别"每 6 秒重发同一串"的脚本
+        # 每用户最近消息（重复检测）
         self._recent: dict[int, deque[tuple[float, str]]] = {}
 
     def _bump_repeat(self, uid: int, plain: str, now: float) -> int:
@@ -819,7 +807,6 @@ class SpamFilter:
         d = Decision(block=False, first_line=preview_line(raw))
         seen = self.store.bump_seen(msg.user_id, now)
 
-        # 回复的目标不在当前私聊里：正常用户只能回复会话内消息，这是构造出来夹带广告的
         if msg.external_reply:
             d.block = True
             d.score = 100
@@ -858,7 +845,7 @@ class SpamFilter:
             )
             return d
 
-        # 链接/@/按钮密度：超过阈值直接拦，不看用户新老
+        # 链接/@/按钮密度
         link_n = len(_URL.findall(raw)) + sum(
             1 for l in msg.links if not _URL.search(l)
         )
@@ -877,14 +864,13 @@ class SpamFilter:
             return d
 
         if not norm:
-            return d  # 纯媒体/纯表情，交给别的手段
+            return d  # 无文本
 
         fp = simhash(norm)
-        # 只有链接的消息归一化后只剩域名，指纹区分不出 t.me/频道A 和 t.me/频道B，
-        # 拿它做同文/黑名单判定会把所有人分享的 t.me 链接当成同一条
+        # 纯链接消息只剩域名，不参与同文/黑名单判定
         plain = re.sub(r"\x01[^\x01]*\x01", "", norm).strip()
         has_text = bool(plain)
-        # 只统计"含字母的短 ASCII 串"：中文催问、纯数字选项都不算
+        # 仅统计短 ASCII 串
         countable = (
             plain.isascii()
             and not plain.isdigit()
@@ -917,7 +903,7 @@ class SpamFilter:
             strong = True
             reasons.append(f"跨账号同文×{len(dup_users) + 1}")
 
-        # 强词/弱词分开算，单个弱词只加分；昵称带广告词同样是强信号
+        # 关键词同时匹配昵称
         sh = [k for k in cfg.strong_keywords if k in norm or k in norm_name]
         wh = [k for k in cfg.weak_keywords if k in norm]
 
@@ -954,8 +940,7 @@ class SpamFilter:
             d.silent = True
             reasons.append(f"{int(cfg.repeat_window)}秒内重复×{reps}")
 
-        # t.me 在白名单里不参与域名统计，引流投放只能靠链接形态识别；
-        # 只在开头几条上判，避免聊天中途贴频道链接被误伤
+        # 仅开头几条消息判定 t.me 链接形态
         if seen <= cfg.early_window:
             urls = _URL.findall(raw)
             best = (0, False, "")
@@ -1002,7 +987,7 @@ class SpamFilter:
             score += cfg.score_no_username
             reasons.append("新账号无username")
 
-        # 双条件：分数够且至少有一个强信号，否则话多的正常用户会被误封
+        # 需同时满足分数阈值与强信号
         threshold = cfg.block_score_new if msg.is_new_user else cfg.block_score
         d.score = score
         d.reasons = reasons
@@ -1010,7 +995,7 @@ class SpamFilter:
         d.block = strong and score >= threshold
         d.review = (not d.block) and (score >= cfg.review_score or (strong and score >= 20))
 
-        # 命中同文广告 => 学进黑名单，后续同文案一律秒拦
+        # 跨账号同文拉黑
         if d.block and dup_users:
             self.store.blacklist(fp, note="cross-user duplicate")
 
@@ -1092,7 +1077,7 @@ class SpamFilter:
         return d
 
     def _persist(self, msg: MsgInfo, norm: str, fp: int, d: Decision, now: float) -> None:
-        # 指纹表只记 fp；被拦的消息才落原文（复核和日报要用）
+        # 只记指纹；被拦的消息才落原文
         self.store.add_fp(fp, msg.user_id, now, d.block)
         if d.block:
             self.store.log_block(
@@ -1135,7 +1120,7 @@ def build_daily_report(store: SpamStore, day: datetime | None = None, limit: int
     if total_users > limit:
         lines.append(f"… 另有 {total_users - limit} 个账号")
 
-    # 待复核：分数不高但被拦的，最可能误封
+    # 待复核
     def _risky(r) -> bool:
         """老客户被拦、或没有任何高置信信号支撑的拦截，才进复核。"""
         rs = r["reasons"] or ""

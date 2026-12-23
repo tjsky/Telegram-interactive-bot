@@ -92,7 +92,7 @@ def _prepare_db() -> None:
 
 TZ = pytz.timezone(os.getenv("BOT_TIMEZONE", "Asia/Shanghai"))
 
-# 管理员判定统一走这里：先 int 化，避免字符串 ID 静默判不中
+# 先 int 化，避免字符串 ID 判不中
 _ADMIN_IDS = frozenset(int(x) for x in admin_user_ids)
 
 
@@ -103,10 +103,10 @@ def _is_admin(uid) -> bool:
         return False
 
 
-# 字体跟代码走，不放 assets/（部署时 assets 常被挂成持久卷）
+# 字体随代码发布，不放在 assets/
 _FONT_DIR = os.path.join(os.path.dirname(__file__), "..", "fonts")
 
-# 内置字体（SIL OFL 1.1），四种字形风格刻意拉开
+# 内置字体
 _BUNDLED_FONTS = (
     "Inter-Bold.otf",
     "JetBrainsMono-Bold.ttf",
@@ -114,7 +114,7 @@ _BUNDLED_FONTS = (
     "ZillaSlab-Bold.ttf",
 )
 
-# 系统兜底只认自由字体，微软字体有版权问题
+# 系统兜底字体
 _SYSTEM_FONT_DIRS = (
     "/usr/share/fonts/truetype/dejavu",
     "/usr/share/fonts/truetype/liberation",
@@ -138,7 +138,6 @@ def _collect_fonts() -> list[str]:
     if bundled:
         return bundled
 
-    # 字体目录被清空时别直接崩
     fallback: list[str] = []
     for d in _SYSTEM_FONT_DIRS:
         for fn in _SYSTEM_FONT_NAMES:
@@ -158,7 +157,6 @@ if _captcha_fonts:
         "、".join(os.path.basename(f) for f in _captcha_fonts),
     )
 else:
-    # 字体缺失只告警不退出
     logger.error("fonts/ 目录下没有可用字体，验证码将退化为默认字体，请检查部署包")
 
 captcha_engine = CaptchaEngine(
@@ -180,7 +178,7 @@ quota = QuotaGuard(window=600, max_messages=30, new_user_window=3600, new_user_m
 REVIEW_TOPIC_NAME = "⚠️ 待审核"
 
 
-# 每个操作一个 Session：共用会在 await 点串数据，一次异常后还会整体卡死
+# 每个操作独立 Session
 @contextmanager
 def db_session():
     s = SessionMaker()
@@ -223,7 +221,7 @@ def user_exists(uid: int) -> bool:
         return s.query(User).filter(User.user_id == uid).first() is not None
 
 
-# 网络抖动重试：只重试可恢复的错误
+# 仅重试可恢复的网络错误
 
 _RETRYABLE = (TimedOut, NetworkError)
 # BadRequest 是 NetworkError 的子类，不能按类型一概重试
@@ -330,14 +328,13 @@ async def safe_reply(update: Update, text: str, **kwargs):
         logger.warning(f"safe_reply failed: {e}")
 
 
-# 验证前先扣住消息，通过后补发；只放内存
+# 验证前暂存消息，通过后补发（仅内存）
 _PENDING_TTL = 15 * 60          # 超过这个时间的旧消息不再补发
 _PENDING_MAX = 5                # 每个用户最多扣几条
 _PENDING_USERS = 2000           # 全局最多跟踪多少个未验证用户
 _pending: dict[int, list[tuple[float, object]]] = {}
 
-# 冷却期内还在提交答案这么多条，基本不可能是人：脚本不读"请等待 N 秒"的提示。
-# 留到 4 是给"手滑连着重输三次"的人留余量，6 秒一条的脚本照样撞上
+# 冷却期内继续提交答案的判定阈值
 _AUTO_BLOCK_LIMIT = 4
 
 GATE_PASS = "pass"              # 已通过验证，本条正常转发
@@ -352,7 +349,7 @@ def _buffer_message(uid: int, msg) -> None:
     _pending[uid] = items[-_PENDING_MAX:]
 
     if len(_pending) > _PENDING_USERS:
-        # 未验证用户可能很多，超量就按最后活跃时间淘汰最旧的一批
+        # 超量时淘汰最旧的用户
         stale = sorted(_pending, key=lambda k: _pending[k][-1][0])
         for k in stale[: len(_pending) - _PENDING_USERS]:
             _pending.pop(k, None)
@@ -363,7 +360,7 @@ def _take_buffered(uid: int) -> list:
     return [m for ts, m in _pending.pop(uid, []) if now - ts < _PENDING_TTL]
 
 
-# 跨消息窗口：只收带文字的消息（text 或 caption），合并识别拆开发送的广告
+# 跨消息窗口：只收带文字的消息
 _TEXT_WINDOW_TTL = 180.0
 _TEXT_WINDOW_MAX = 10
 _TEXT_WINDOW_USERS = 5000
@@ -389,7 +386,7 @@ def _text_window_add(uid: int, msg, text: str, links: tuple[str, ...]) -> list[d
 async def _retract_window(
     context: ContextTypes.DEFAULT_TYPE, uid: int, entries: list[dict]
 ) -> int:
-    """删掉窗口里已转发到后台群的消息，避免拆开发的前几条留在后台。"""
+    """撤回窗口内已转发到后台群的消息。"""
     mids = [int(e["message_id"]) for e in entries if e.get("message_id")]
     if not mids:
         return 0
@@ -551,7 +548,7 @@ async def send_challenge(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str:
     """验证门禁，返回 GATE_* 三种结果之一。"""
-    # 外文名账号拦在出验证码之前；已验证的老用户在上面就放行了，改名不影响
+    # 外文名拦截在发验证码之前
     if await _name_gate(update, context):
         return GATE_STOP
 
@@ -561,10 +558,9 @@ async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
     if captcha_engine.is_human(uid):
         return GATE_PASS
 
-    # 冷却 / 拉黑检查必须在生成图片之前，否则高频消息会不停刷图
+    # 冷却 / 拉黑检查在生成图片之前
     left = captcha_engine.cooldown_left(uid)
     if left < 0:
-        # 已拉黑。回话等于告诉对方"bot 在线且在响应"，只会招来更多刷屏
         return GATE_STOP
 
     if disable_captcha:
@@ -573,9 +569,6 @@ async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
     msg = update.message
 
     if left > 0:
-        # 冷却期内完全静默：答错那一次已经说了要等多久，之后每条都回一句
-        # 就成了给自动化脚本的存活反馈。但"还在提交答案"要记下来 ——
-        # 人会等，脚本不会；求助类消息（"图看不清"）不算，否则正常人也中招
         if msg is not None and _looks_like_answer(msg.text or msg.caption or ""):
             n = captcha_engine.store.bump_blocked(uid)
             if n >= _AUTO_BLOCK_LIMIT:
@@ -591,7 +584,6 @@ async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
 
     text = msg.text if msg else ""
     if not _looks_like_answer(text):
-        # 不是答案就是随口另一句，扣住别算答错
         if msg is not None:
             _buffer_message(uid, msg)
         await _nag(update, context, "请先完成验证：直接发送图片里的字符。")
@@ -600,12 +592,12 @@ async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
     result = captcha_engine.verify_text(uid, text)
 
     if result.verdict is Verdict.OK:
-        # 这条是答案，消费掉；清令牌桶，否则紧接着的第一句会被压
+        # 清空令牌桶
         _buckets.pop(uid, None)
         return GATE_VERIFIED
 
     if result.verdict is Verdict.HONEYPOT:
-        # 同一答案发给多个号 = 批量破解，影子封禁
+        # 同一答案被多个账号使用：影子封禁
         context.user_data["shadow_banned"] = True
         _buckets.pop(uid, None)
         return GATE_VERIFIED
@@ -620,7 +612,6 @@ async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
         await send_challenge(update, context)
         return GATE_STOP
 
-    # WRONG：挑战已消费，下一条消息会拿到新图
     await safe_reply(
         update,
         f"答案不正确，{int(result.cooldown_left)} 秒后再试"
@@ -629,21 +620,20 @@ async def check_human(update: Update, context: ContextTypes.DEFAULT_TYPE) -> str
     return GATE_STOP
 
 
-# 相册是 N 条共用 media_group_id 的更新，攒齐一次发出，静默窗口 3 秒；
-# 服务端原子创建，同组 message_id 必连续，断号说明还没到齐。
+# 相册：共用 media_group_id 的更新，攒齐后一次发出；同组 message_id 连续
 _MEDIA_GROUP_DELAY = 3.0
 _MEDIA_GROUP_GAP_RETRY = 2.0
 _MEDIA_GROUP_MAX_WAIT = 15.0
 
-# 刚发过的组记 120 秒，迟到的尾巴不算新相册
+# 已发送的组缓存 120 秒，用于识别迟到元素
 _sent_groups: dict[str, float] = {}
 _LATE_ALBUM_GRACE = 120.0
 
-# 只在一条都没发出去时重试整组
+# 一条都没发出时重试整组
 _MEDIA_GROUP_RETRY_DELAY = 30.0
 _MEDIA_GROUP_MAX_RETRY = 2
 
-# sendMediaGroup 只支持这四种，其余整组退回逐条复制
+# sendMediaGroup 支持的媒体类型
 _ALBUM_KINDS = ("photo", "video", "document", "audio")
 
 
@@ -714,7 +704,7 @@ async def _send_media_group_later(context: ContextTypes.DEFAULT_TYPE):
     if not items:
         return
 
-    # 断号 = 中间那张还在路上，稍等；有总时长上限，防更新真丢
+    # 断号时等待缺失更新，超时后按现有内容发送
     ids = [i["message_id"] for i in items]
     holed = any(b - a > 1 for a, b in zip(ids, ids[1:]))
     if holed:
@@ -751,7 +741,7 @@ async def _send_media_group_later(context: ContextTypes.DEFAULT_TYPE):
     async def deliver(tid):
         """整组发一次，失败就退回逐条复制。返回 (结果列表, 最后一个异常)。"""
         err = None
-        # 用 sendMediaGroup 重建相册；copyMessages 会散成 N 条
+        # 用 sendMediaGroup 重建相册，避免 copyMessages 散成多条
         if len(items) >= 2 and all(
             i["media_type"] in _ALBUM_KINDS and i["file_id"] for i in items
         ):
@@ -774,7 +764,7 @@ async def _send_media_group_later(context: ContextTypes.DEFAULT_TYPE):
                     e,
                 )
 
-        # 兜底逐条复制，宁散不丢
+        # 逐条复制兜底
         out = []
         for it in items:
             try:
@@ -801,7 +791,7 @@ async def _send_media_group_later(context: ContextTypes.DEFAULT_TYPE):
 
     sent, err = await deliver(thread_id)
 
-    # 定时任务不经过 _copy_into_topic，话题没了要自己重建
+    # 话题不存在时自行重建
     if (
         direction == "u2a"
         and not is_delete_topic_as_ban_forever
@@ -859,13 +849,13 @@ async def _send_media_group_later(context: ContextTypes.DEFAULT_TYPE):
                     user_id=owner,
                 )
             )
-        # 发完即删，避免重复转发和无限增长
+        # 发完即删
         s.query(MediaGroupMesssage).filter(
             MediaGroupMesssage.media_group_id == media_group_id,
             MediaGroupMesssage.chat_id == from_chat_id,
         ).delete()
 
-    # 记下刚发过的组，供迟到元素识别
+    # 记录刚发过的组
     if pairs:
         now = time.time()
         _sent_groups[_group_key(from_chat_id, media_group_id)] = now
@@ -879,9 +869,9 @@ async def _send_media_group_later(context: ContextTypes.DEFAULT_TYPE):
 async def send_media_group_later(
     delay: float, chat_id, target_id, media_group_id, direction, context
 ):
-    # 每来一张就重排，发送时刻 = 最后一张 + delay
+    # 每次收到新元素都重排，发送时刻 = 最后一张 + delay
     name = f"mg_{chat_id}_{target_id}_{direction}_{media_group_id}"
-    # first_seen 要跨重排传递，否则缺号能无限等
+    # first_seen 需跨重排保留
     first_seen = 0.0
     for old in context.job_queue.get_jobs_by_name(name):
         if isinstance(old.data, dict):
@@ -928,7 +918,6 @@ async def send_contact_card(chat_id, message_thread_id, tg_user, context: Contex
             )
             return
     except Exception as e:
-        # 没头像、被拉黑都会走这里，不能让它把 handler 带崩
         logger.warning(f"profile photo failed for {tg_user.id}: {e}")
 
     try:
@@ -968,7 +957,6 @@ async def ensure_thread(context: ContextTypes.DEFAULT_TYPE, tg_user) -> int:
         u.last_name = tg_user.last_name
         u.username = tg_user.username
 
-    # 话题已建好，提示发不出去不能反过来算失败
     try:
         await _retry(
             lambda: context.bot.send_message(
@@ -986,7 +974,7 @@ async def ensure_thread(context: ContextTypes.DEFAULT_TYPE, tg_user) -> int:
 
 
 def _load_user(uid: int):
-    """取一条 User 行。expire_on_commit=False，出块之后仍可读字段。"""
+    """取一条 User 行。"""
     with db_session() as s:
         return s.query(User).filter(User.user_id == uid).first()
 
@@ -1084,7 +1072,7 @@ def _short_dur(seconds: float) -> str:
 def _basic_status_line(seconds: float, for_admin: bool = False) -> str:
     if for_admin:
         return f"🟢 服务正常 · 已运行 {_fmt_duration(seconds)}"
-    # 普通用户只给天数，向上取整且至少 1 天，不暴露精确启动时间
+    # 普通用户只显示天数，向上取整且至少 1 天
     days = max(1, math.ceil(max(0.0, seconds) / 86400))
     return f"🟢 服务正常 · 已运行 {days} 天"
 
@@ -1211,7 +1199,6 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     user = update.effective_user
 
-    # 从 /stop 恢复
     resumed = _set_stopped(user.id, False)
 
     if _is_admin(user.id):
@@ -1269,7 +1256,6 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_html(panel)
 
 
-# 文案分两份：管理命令只出现在 _HELP_ADMIN
 
 _HELP_USER = """<b>怎么用</b>
 
@@ -1284,7 +1270,7 @@ PS：Bot 有反刷屏和反 SPAM 机制，正常聊天应该不会触发，如�
 <code>/stop</code> — 停止对话（重新 <code>/start</code> 前都无法对话）
 <code>/start</code> — 开始对话"""
 
-# 验证码关掉的时候（DISABLE_CAPTCHA=TRUE）这句不能出现，否则是说谎
+# 关闭验证码时不显示这句
 _CAPTCHA_LINE = "第一次联系的时候，需要先通过人机验证：正确回复图片里的验证码字符。\n\n"
 
 _HELP_ADMIN = """<b>管理员命令</b>
@@ -1336,11 +1322,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     user = update.effective_user
     admin = _is_admin(user.id)
-    # 打一行日志，方便排查身份判定
     logger.info(f"help uid={user.id} admin={admin}")
     text = _HELP_ADMIN if admin else _help_user_text()
     kwargs = {"parse_mode": "HTML"}
-    # 在话题里问的就在话题里答，别飘到主群
     thread_id = getattr(update.message, "message_thread_id", None)
     if thread_id:
         kwargs["message_thread_id"] = thread_id
@@ -1400,7 +1384,6 @@ async def clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
             m.user_chat_message_id
             for m in s.query(MessageMap).filter(MessageMap.user_id == target_user_id).all()
         ]
-        # 映射表一起删，否则只增不减
         s.query(MessageMap).filter(MessageMap.user_id == target_user_id).delete()
 
     for i in range(0, len(msg_ids), 100):
@@ -1447,7 +1430,7 @@ async def _broadcast(context: ContextTypes.DEFAULT_TYPE):
                 logger.debug(f"broadcast to {uid} failed: {e}")
                 failed += 1
                 break
-        # 主动节流，约 20 条/秒
+        # 约 20 条/秒
         await asyncio.sleep(0.05)
 
     logger.info(f"broadcast done: {done} ok, {failed} failed")
@@ -1514,11 +1497,11 @@ async def release_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     captcha_engine.store.reset(uid)
-    # 冷却期计数和静默标记都在内存里，不一起清掉的话放行等于没放
+    # 清除内存中的冷却计数与静默标记
     captcha_engine.store.clear_blocked(uid)
     _silenced.pop(uid, None)
     _text_windows.pop(uid, None)
-    # _pending 故意保留：验证前被扣住的那几条还在，他重新过验证时会被补发
+    # _pending 保留，用户重新验证后补发
     with db_session() as s:
         if u := s.query(User).filter(User.user_id == uid).first():
             u.message_thread_id = 0
@@ -1527,7 +1510,7 @@ async def release_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sent = await _redeliver_blocked(context, uid)
     spam_store.release_user(uid)
     if was_name_block:
-        # 名字不会因为放行而变，不标成已通过的话下一条消息会再被拦一次
+        # 标为已验证，避免下一条消息再次被外文名拦截
         captcha_engine.store.mark_passed(uid, time.time())
     await safe_reply(
         update,
@@ -1562,7 +1545,7 @@ async def ban_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def _keyword_arg(context: ContextTypes.DEFAULT_TYPE) -> str:
-    # 词里可能有空格（"earn daily"），args 是按空格切的，拼回去
+    # 支持带空格的词
     return " ".join(context.args or []).strip()
 
 
@@ -1677,11 +1660,9 @@ async def daily_spam_report(context: ContextTypes.DEFAULT_TYPE):
 async def daily_prune(context: ContextTypes.DEFAULT_TYPE):
     n = spam_store.prune()
     captcha_engine.store.prune()
-    # 令牌桶按 uid 存，不清理会跟着用户数一直涨
     cutoff = time.time() - 86400
     for k in [k for k, (_, ts) in _buckets.items() if ts < cutoff]:
         _buckets.pop(k, None)
-    # 重复检测的每用户缓冲同样按 uid 存
     spam_filter.prune_memory()
     logger.info(f"pruned {n} spam rows")
 
@@ -1746,7 +1727,7 @@ async def _maybe_escalate(uid: int, tg_user, context: ContextTypes.DEFAULT_TYPE)
         logger.warning(f"escalate failed: {e}")
 
 
-# 判为自动化的用户：整条链路静默一段时间，连验证码都不发
+# 判为自动化的用户：静默一段时间
 _SILENCE_TTL = 1800.0
 _silenced: dict[int, float] = {}   # uid -> 解除时间
 
@@ -1761,13 +1742,12 @@ def _is_silenced(uid: int) -> bool:
     return True
 
 
-# 同时处理的更新上限，超出说明是脚本在灌
+# 同时处理的更新上限
 _BURST_MAX = 30
 _inflight: dict[int, int] = {}
 
 
-# 令牌桶：桶里 8 个，前 8 条直接放行，之后每 MESSAGE_INTERVAL 秒补 1 个；
-# 固定间隔会把「连发 5 张图」拖成 20 秒。
+# 令牌桶：容量固定，按 MESSAGE_INTERVAL 补充
 _BUCKET_SIZE = 8
 _BUCKET_USERS = 5000
 _buckets: dict[int, tuple[float, float]] = {}  # uid -> (剩余令牌, 上次更新时间)
@@ -1798,7 +1778,7 @@ async def _rate_limit(uid: int) -> None:
     await asyncio.sleep(wait)
 
 
-# 硬拒绝，但提示 5 分钟一次就够
+# 配额提示节流间隔
 _QUOTA_NOTICE_GAP = 300.0
 _quota_notice: dict[int, float] = {}
 
@@ -1822,7 +1802,7 @@ def _album_started(msg) -> bool:
     if not msg.media_group_id:
         return False
 
-    # 这一组刚发过 → 迟到的尾巴，不再算新相册
+    # 刚发过的组：迟到元素
     key = _group_key(msg.chat.id, msg.media_group_id)
     sent_at = _sent_groups.get(key)
     if sent_at is not None:
@@ -1899,7 +1879,7 @@ def _raw_payload(msg) -> str:
 
 
 def _text_links(msg) -> tuple[str, ...]:
-    """text_link 的目标 URL 不在 text 里，不取出来等于看不见这个链接。"""
+    """提取 text_link 实体中的隐藏链接。"""
     out: list[str] = []
     ents = (
         *tuple(getattr(msg, "entities", None) or ()),
@@ -1914,7 +1894,7 @@ def _text_links(msg) -> tuple[str, ...]:
 
 
 def _is_external_reply(msg) -> bool:
-    """回复了当前私聊之外的会话/故事：正常用户做不到，只能是构造消息夹带外部广告。"""
+    """回复了当前私聊之外的会话或故事。"""
     if getattr(msg, "external_reply", None) is not None:
         return True
     if getattr(msg, "reply_to_story", None) is not None:
@@ -1928,7 +1908,7 @@ def _is_external_reply(msg) -> bool:
     return False
 
 
-# 正常用户不会发的消息类型：字段 -> 拦截理由，要加类型往这里补一行
+# 按消息字段拦截的异常类型
 _RISKY_MSG_FIELDS = (
     ("contact", "联系人消息"),
     ("story", "故事/动态"),
@@ -2019,7 +1999,7 @@ async def _handle_u2a(
     uid = user.id
     msg = update.message
 
-    # 用户已 /stop，静默丢弃；命令本身由独立 handler 处理
+    # 用户已 /stop：静默丢弃
     if _is_stopped(uid):
         logger.info(f"stopped uid={uid} dropped msg={msg.message_id}")
         return
@@ -2032,14 +2012,14 @@ async def _handle_u2a(
         logger.info(f"shadow-banned {uid} dropped")
         return
 
-    # 通过验证的用户：保存 Bot 实际收到的原始消息，留着复盘漏拦（30 天自动清理）
+    # 已验证用户的原始消息入库（保留 30 天）
     if disable_captcha or captcha_engine.is_human(uid):
         try:
             spam_store.log_raw(uid, msg.id, time.time(), _raw_payload(msg))
         except Exception as e:
             logger.warning(f"raw log failed uid={uid}: {e}")
 
-    # 引用会话外消息 / 正常人不会发的消息类型直接拦，放在验证码之前：不用给反馈
+    # 引用会话外消息 / 异常消息类型直接拦
     external = _is_external_reply(msg)
     risky = _risky_types(msg)
     if external or risky:
@@ -2065,7 +2045,7 @@ async def _handle_u2a(
         )
         return
 
-    # 只对已验证用户整形；相册整组跳过，靠定时任务合并
+    # 已验证用户限流；相册整组交给定时任务
     if not replayed and not msg.media_group_id and captcha_engine.is_human(uid):
         await _rate_limit(uid)
 
@@ -2075,8 +2055,7 @@ async def _handle_u2a(
         return
 
     if gate == GATE_VERIFIED:
-        # 在冷却期里刷过消息的号，即使最后答对了也不补发：
-        # 验证前扣下的那几条正是广告，补发等于把广告亲手送进后台
+        # 验证前在冷却期刷过消息的号不补发
         if captcha_engine.looks_automated(uid, limit=_AUTO_BLOCK_LIMIT):
             await _drop_automated(context, uid, "通关前在冷却期刷消息")
             return
@@ -2113,7 +2092,7 @@ async def _handle_u2a(
         custom_emojis=_custom_emoji_count(msg),
     )
 
-    # 近 3 分钟带文字的消息合并判：同账号 @+t.me 配对、合并关键词
+    # 跨消息窗口合并判定
     if text.strip() and not _is_admin_replied(uid):
         entries = _text_window_add(uid, msg, text, links)
         merged = "\n".join(e["text"] for e in entries)
@@ -2144,18 +2123,17 @@ async def _handle_u2a(
     verdict = spam_filter.check(info)
 
     if verdict.block:
-        # 静默失败：不回复、不转发、不建话题
+        # 静默拦截：不回应、不转发
         logger.info(f"blocked uid={uid} score={verdict.score} {verdict.reasons}")
         if verdict.silent:
-            # 判为脚本：整条链路停 30 分钟，并把已经进了后台的话题一起删掉。
-            # 不拉黑 —— 万一有人真的把同一句话说了三遍，30 分钟后还能回来
+            # 静默一段时间并清空后台话题
             _silenced[uid] = time.time() + _SILENCE_TTL
             logger.info(f"automation uid={uid} 静默 {int(_SILENCE_TTL / 60)} 分钟，清空后台话题")
             await _drop_conversation(context, uid)
         await _maybe_escalate(uid, user, context)
         return
 
-    # 补发的不计配额；相册整组算一条（同组已落库则直接放行）
+    # 补发不计配额；相册整组算一条
     if not replayed and not _album_started(msg):
         ok, reason = quota.allow(uid, captcha_engine.store.get_state(uid)[3])
         if not ok:
@@ -2184,7 +2162,7 @@ async def _handle_u2a(
             )
             if m:
                 params["reply_to_message_id"] = m.group_chat_message_id
-        # 被引用的消息可能已删，允许没有回复目标也照发
+        # 原消息可能已删，允许无回复目标
         params["allow_sending_without_reply"] = True
 
     if msg.media_group_id:
@@ -2218,10 +2196,8 @@ async def _handle_u2a(
             **params,
         )
     except BadRequest as e:
-        # 不是话题丢失（那种已重建），多半是类型不支持或权限不足
         logger.warning(f"u2a send failed uid={uid}: {e}")
         if _is_thread_gone(e):
-            # 封禁模式，或重建话题本身也失败了
             if is_delete_topic_as_ban_forever:
                 await safe_reply(update, "对话已被关闭。")
             else:
@@ -2230,12 +2206,12 @@ async def _handle_u2a(
             await safe_reply(update, "这条消息没能转过去，换个格式再发一次试试。")
         return
     except Forbidden:
-        # bot 被踢出群 / 被降权
+        # bot 在后台群无发言权限
         logger.error("u2a forbidden: bot 在后台群没有发言权限 uid=%s", uid)
         await safe_reply(update, "消息暂时无法送达，请联系管理员检查后台配置。")
         return
     except Exception as e:
-        # 内部异常不回给用户，里面有 SQL 和文件路径
+        # 不回显内部异常
         logger.exception(f"u2a fatal uid={uid}: {e}")
         await safe_reply(update, "发送失败，请稍后重试。")
         return
@@ -2301,7 +2277,7 @@ async def forwarding_message_a2u(update: Update, context: ContextTypes.DEFAULT_T
             await safe_reply(update, "对话已关闭，请先打开话题。")
             return
 
-    # 用户已 /stop：不推送，但要回执，否则管理员以为发出去了
+    # 用户已 /stop：不推送，仅回执
     if _is_stopped(user_id):
         await safe_reply(
             update,
@@ -2310,7 +2286,7 @@ async def forwarding_message_a2u(update: Update, context: ContextTypes.DEFAULT_T
         )
         return
 
-    # 管理员主动回复过 = 人工确认没问题，之后不再做跨消息窗口检测
+    # 管理员已回复：关闭该用户的跨消息检测
     if _mark_admin_replied(user_id):
         logger.info(f"admin replied uid={user_id}：关闭跨消息检测")
 
@@ -2355,7 +2331,7 @@ async def forwarding_message_a2u(update: Update, context: ContextTypes.DEFAULT_T
             )
         )
     except Forbidden:
-        # 100% 确定：用户把 bot 拉黑了 / 注销了账号。重试没有意义。
+        # 用户拉黑 bot 或注销账号
         logger.info(f"a2u forbidden: user {user_id} blocked the bot")
         await safe_reply(update, "对方已经拉黑了机器人，这条消息未送达。")
         return
@@ -2427,11 +2403,7 @@ async def on_edited_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def _handle_conflict(context: ContextTypes.DEFAULT_TYPE, err: Conflict) -> None:
-    """getUpdates 撞车。
-
-    网络抖动后旧的长轮询在 Telegram 侧还挂着，重连时会撞一次，PTB 自己会重试；
-    只有短时间内反复撞，才说明确实有第二个进程在用同一个 token。
-    """
+    """getUpdates 撞车：短时间内多次才视为第二个轮询源。"""
     now = time.time()
     first = context.bot_data.get("conflict_first", now)
     if now - first > 600:
@@ -2470,7 +2442,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
         logger.warning(f"网络异常（可自愈）：{type(err).__name__}: {err}")
         return
 
-    # 轮询撞车不是代码错误，逐次打 traceback 只会把真问题淹掉
+    # 轮询撞车单独处理
     if isinstance(err, Conflict):
         await _handle_conflict(context, err)
         return
@@ -2502,7 +2474,7 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
         pass
 
 
-# 命令菜单：管理员那份只挂后台群
+# 管理命令菜单仅挂在后台群
 _USER_COMMANDS = [
     BotCommand("start", "开始 / 恢复接收"),
     BotCommand("help", "使用说明"),
@@ -2522,7 +2494,7 @@ _ADMIN_GROUP_COMMANDS = _USER_COMMANDS + [
     BotCommand("raw", "导出原始消息：回复消息或 /raw 用户ID"),
 ]
 
-# 管理员私聊时输入框里也多一个 /status，普通用户看不到
+# 管理员私聊菜单
 _ADMIN_PRIVATE_COMMANDS = _USER_COMMANDS + [
     BotCommand("status", "查看完整运行状态"),
 ]
@@ -2554,11 +2526,7 @@ _LOCK_FH = None
 
 
 def _single_instance_lock():
-    """同目录只允许一个进程轮询，抢不到锁直接退出。
-
-    两个进程用同一个 token 轮询时，Telegram 会不停返回 Conflict，
-    双方都收不到消息。与其让它跑起来再报错，不如启动时就挡住。
-    """
+    """同目录只允许一个进程轮询，抢不到锁直接退出。"""
     global _LOCK_FH
 
     lock_path = os.path.join(ASSETS_DIR, f"{app_name}.lock")
@@ -2589,15 +2557,15 @@ def _single_instance_lock():
 
     with open(pid_path, "w", encoding="utf-8") as f:
         f.write(str(os.getpid()))
-    # 挂在模块级，避免调用方丢掉返回值后句柄被回收、锁提前释放
+    # 挂到模块级，避免锁句柄被回收
     _LOCK_FH = fh
     return fh
 
 
 if __name__ == "__main__":
     os.makedirs(ASSETS_DIR, exist_ok=True)
-    # 先抢锁再碰数据库：两个进程同时建表会撞 SQLite 写锁
-    _lock = _single_instance_lock()  # 必须活到进程结束，否则锁会被回收
+    # 先抢锁再访问数据库
+    _lock = _single_instance_lock()  # 必须活到进程结束
     _prepare_db()
 
     pickle_persistence = PicklePersistence(
@@ -2607,9 +2575,8 @@ if __name__ == "__main__":
         ApplicationBuilder()
         .token(bot_token)
         .persistence(persistence=pickle_persistence)
-        # 并发前提：per-operation Session + 每用户锁
         .concurrent_updates(True)
-        # 放宽超时：跨境线路按默认 5 秒太紧
+        # 放宽网络超时
         .connect_timeout(15.0)
         .read_timeout(15.0)
         .write_timeout(30.0)
@@ -2620,9 +2587,7 @@ if __name__ == "__main__":
     )
 
     application.add_handler(CommandHandler("start", start, filters.ChatType.PRIVATE))
-    # /status 不挂位置过滤器：普通用户私聊与其他群在函数内部静默忽略
     application.add_handler(CommandHandler("status", status_cmd))
-    # /help 不限私聊：管理员在话题里也能随手查，回复会跟到同一个话题
     application.add_handler(CommandHandler("help", help_cmd))
     application.add_handler(CommandHandler("privacy", privacy_cmd, filters.ChatType.PRIVATE))
     application.add_handler(CommandHandler("stop", stop_cmd, filters.ChatType.PRIVATE))

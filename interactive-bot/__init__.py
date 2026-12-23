@@ -5,7 +5,7 @@ import platform
 
 from dotenv import load_dotenv
 
-# 所有运行时路径都锚在项目根，不依赖启动时的工作目录
+# 路径锚在项目根
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(BASE_DIR, "assets")
 
@@ -69,7 +69,6 @@ block_foreign_name = os.getenv("BLOCK_FOREIGN_NAME", "TRUE").strip().upper() != 
 # 0 表示不限制
 message_interval = _int_env("MESSAGE_INTERVAL", 5)
 
-# 启动横幅：带 pid 的分隔线切开每次启动，配置行里带上生效的管理员 ID
 logger.info("=" * 68)
 logger.info(
     "启动 %s | pid=%s | Python %s | %s",
