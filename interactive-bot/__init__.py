@@ -69,6 +69,11 @@ block_foreign_name = os.getenv("BLOCK_FOREIGN_NAME", "TRUE").strip().upper() != 
 # 0 表示不限制
 message_interval = _int_env("MESSAGE_INTERVAL", 5)
 
+# 自定义词表路径；留空用 assets/keywords.txt，相对路径按项目根解析
+keywords_file = (os.getenv("KEYWORDS_FILE") or "").strip()
+if keywords_file and not os.path.isabs(keywords_file):
+    keywords_file = os.path.normpath(os.path.join(BASE_DIR, keywords_file))
+
 logger.info("=" * 68)
 logger.info(
     "启动 %s | pid=%s | Python %s | %s",
@@ -86,3 +91,5 @@ logger.info(
     len(admin_user_ids),
     ",".join(str(x) for x in admin_user_ids),
 )
+if keywords_file:
+    logger.info("自定义词表：%s", keywords_file)

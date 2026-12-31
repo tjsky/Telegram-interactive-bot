@@ -22,6 +22,7 @@ from telegram import (
     InputMediaDocument,
     InputMediaPhoto,
     InputMediaVideo,
+    LinkPreviewOptions,
     Update,
 )
 from telegram.error import (
@@ -59,6 +60,7 @@ from . import (
     disable_captcha,
     is_delete_topic_as_ban_forever,
     is_delete_user_messages,
+    keywords_file,
     logger,
     message_interval,
     welcome_message,
@@ -71,6 +73,7 @@ from .captcha_engine import (
     Verdict,
 )
 from .spam_filter import (
+    FilterConfig,
     MsgInfo,
     SpamFilter,
     SpamStore,
@@ -171,7 +174,9 @@ captcha_engine = CaptchaEngine(
 )
 
 spam_store = SpamStore(os.path.join(ASSETS_DIR, "spam.db"))
-spam_filter = SpamFilter(store=spam_store)
+spam_filter = SpamFilter(
+    cfg=FilterConfig(user_keyword_file=keywords_file), store=spam_store
+)
 # 配额：10 分钟 30 条；新号首小时 10 条
 quota = QuotaGuard(window=600, max_messages=30, new_user_window=3600, new_user_max=10)
 
@@ -1652,7 +1657,12 @@ async def daily_spam_report(context: ContextTypes.DEFAULT_TYPE):
     text = build_daily_report(spam_store)
     for chunk in _split_message(text, 3800):
         try:
-            await context.bot.send_message(admin_group_id, chunk)
+            await context.bot.send_message(
+                admin_group_id,
+                chunk,
+                parse_mode="HTML",
+                link_preview_options=LinkPreviewOptions(is_disabled=True),
+            )
         except Exception as e:
             logger.warning(f"daily report failed: {e}")
 
@@ -1667,17 +1677,63 @@ async def daily_prune(context: ContextTypes.DEFAULT_TYPE):
     logger.info(f"pruned {n} spam rows")
 
 
+_BQ_OPEN = "<blockquote expandable>"
+_BQ_CLOSE = "</blockquote>"
+
+
 def _split_message(text: str, limit: int) -> list[str]:
-    out, buf = [], ""
-    for line in text.split("\n"):
-        if len(buf) + len(line) + 1 > limit:
-            if buf:
-                out.append(buf)
-            buf = line
+    """按行切分，切点落在引用块内时闭合后在下片重开。"""
+    out: list[str] = []
+    buf: list[str] = []
+    size = 0
+    in_bq = False
+
+    def flush() -> None:
+        nonlocal buf, size
+        if not buf:
+            return
+        chunk = "\n".join(buf)
+        if in_bq:
+            chunk += "\n" + _BQ_CLOSE
+        out.append(chunk)
+        if in_bq:
+            buf = [_BQ_OPEN]
+            size = len(_BQ_OPEN)
         else:
-            buf = f"{buf}\n{line}" if buf else line
+            buf = []
+            size = 0
+
+    for line in text.split("\n"):
+        if line == _BQ_OPEN:
+            in_bq = True
+            if buf:
+                buf.append(line)
+                size += 1 + len(line)
+            else:
+                buf = [line]
+                size = len(line)
+            continue
+        if line == _BQ_CLOSE:
+            buf.append(line)
+            size += 1 + len(line)
+            in_bq = False
+            continue
+        add = len(line) + (1 if buf else 0)
+        cap = limit - (len(_BQ_CLOSE) + 1 if in_bq else 0)
+        if buf and size + add > cap:
+            flush()
+            add = len(line)
+        if buf:
+            buf.append(line)
+            size += 1 + len(line)
+        else:
+            buf = [line]
+            size = len(line)
     if buf:
-        out.append(buf)
+        chunk = "\n".join(buf)
+        if in_bq:
+            chunk += "\n" + _BQ_CLOSE
+        out.append(chunk)
     return out
 
 

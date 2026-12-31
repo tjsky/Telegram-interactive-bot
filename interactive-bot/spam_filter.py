@@ -13,6 +13,7 @@ import unicodedata
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from html import escape
 from urllib.parse import parse_qsl, urlsplit
 
 
@@ -659,8 +660,9 @@ class SpamStore:
 class UserKeywords:
     """管理员维护的词表：一行一个，# 开头是注释，改完自动生效。"""
 
-    def __init__(self, path: str):
+    def __init__(self, path: str, example_path: str = ""):
         self.path = path
+        self._example_path = example_path
         self._words: tuple[str, ...] = ()
         self._mtime = -1.0
         self._next_check = 0.0
@@ -674,6 +676,8 @@ class UserKeywords:
         example = os.path.join(
             os.path.dirname(os.path.abspath(self.path)), "keywords_example.txt"
         )
+        if not os.path.exists(example) and self._example_path:
+            example = self._example_path
         try:
             os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
             if os.path.exists(example):
@@ -772,10 +776,11 @@ class SpamFilter:
     def __init__(self, cfg: FilterConfig | None = None, store: SpamStore | None = None):
         self.cfg = cfg or FilterConfig()
         self.store = store or SpamStore()
-        kw_path = self.cfg.user_keyword_file or os.path.join(
-            os.path.dirname(self.store.path), "keywords.txt"
+        default_dir = os.path.dirname(self.store.path)
+        kw_path = self.cfg.user_keyword_file or os.path.join(default_dir, "keywords.txt")
+        self.keywords = UserKeywords(
+            kw_path, example_path=os.path.join(default_dir, "keywords_example.txt")
         )
-        self.keywords = UserKeywords(kw_path)
         # 每用户最近消息（重复检测）
         self._recent: dict[int, deque[tuple[float, str]]] = {}
 
@@ -1087,8 +1092,15 @@ class SpamFilter:
             )
 
 
+def _user_id_html(uid: int, username: str = "") -> str:
+    """有 username 时链接到个人主页，否则等宽显示。"""
+    if username:
+        return f'<a href="https://t.me/{escape(username)}">{uid}</a>'
+    return f"<code>{uid}</code>"
+
+
 def build_daily_report(store: SpamStore, day: datetime | None = None, limit: int = 15) -> str:
-    """生成昨天的拦截汇总。"""
+    """生成昨天的拦截汇总（HTML）。"""
     day = day or (datetime.now() - timedelta(days=1))
     start = day.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     end = (day.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)).timestamp()
@@ -1109,16 +1121,20 @@ def build_daily_report(store: SpamStore, day: datetime | None = None, limit: int
     ordered = sorted(by_user.items(), key=lambda kv: -len(kv[1]))
 
     lines.append("🚫 已拦截")
+    lines.append("<blockquote expandable>")
     for i, (uid, items) in enumerate(ordered[:limit], 1):
         r0 = items[0]
-        uname = f" @{r0['username']}" if r0["username"] else ""
-        lines.append(f"{i}. {r0['name'] or '未知'}{uname} ({uid}) — {len(items)} 条")
-        lines.append(f"   「{preview_line(r0['text'])}」")
+        uname = f" @{escape(r0['username'])}" if r0["username"] else ""
+        name = escape(r0["name"] or "未知")
+        uid_html = _user_id_html(uid, r0["username"] or "")
+        lines.append(f"{i}. {name}{uname} ({uid_html}) — {len(items)} 条")
+        lines.append(f"   「{escape(preview_line(r0['text']))}」")
         if r0["reasons"]:
-            lines.append(f"   命中：{r0['reasons'].replace('|', ' / ')}")
+            lines.append(f"   命中：{escape(r0['reasons'].replace('|', ' / '))}")
 
     if total_users > limit:
         lines.append(f"… 另有 {total_users - limit} 个账号")
+    lines.append("</blockquote>")
 
     # 待复核
     def _risky(r) -> bool:
@@ -1132,7 +1148,7 @@ def build_daily_report(store: SpamStore, day: datetime | None = None, limit: int
 
     suspicious = [r for r in rows if _risky(r)]
     if suspicious:
-        lines += ["", "👀 建议复核（可能误封）"]
+        lines += ["", "👀 建议复核（可能误封）", "<blockquote expandable>"]
         seen = set()
         n = 0
         for r in suspicious:
@@ -1142,10 +1158,13 @@ def build_daily_report(store: SpamStore, day: datetime | None = None, limit: int
             n += 1
             if n > 5:
                 break
-            uname = f" @{r['username']}" if r["username"] else ""
-            lines.append(f"{n}. {r['name'] or '未知'}{uname} ({r['user_id']})")
-            lines.append(f"   「{preview_line(r['text'])}」")
-            lines.append(f"   /release_user {r['user_id']}  可放行该账号")
+            uname = f" @{escape(r['username'])}" if r["username"] else ""
+            name = escape(r["name"] or "未知")
+            uid_html = _user_id_html(r["user_id"], r["username"] or "")
+            lines.append(f"{n}. {name}{uname} ({uid_html})")
+            lines.append(f"   「{escape(preview_line(r['text']))}」")
+            lines.append(f"   <code>/release_user {r['user_id']}</code> 可放行该账号")
+        lines.append("</blockquote>")
 
     return "\n".join(lines)
 
